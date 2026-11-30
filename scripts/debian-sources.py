@@ -1,0 +1,265 @@
+"""Collect exact Debian source packages corresponding to the release images."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+import lzma
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from quality_images import LOCAL_IMAGES
+
+SNAPSHOT = "https://snapshot.debian.org"
+MIRRORS = (
+    ("https://deb.debian.org/debian", "bookworm"),
+    ("https://deb.debian.org/debian", "bookworm-updates"),
+    ("https://deb.debian.org/debian-security", "bookworm-security"),
+)
+MAX_ARCHIVE_BYTES = 1800 * 1024**2
+PACKAGE_FIELDS = "${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\\n"
+UPSTREAM_SOURCES = {
+    "hadolint-2.12.0-source.tar.gz": (
+        "https://codeload.github.com/hadolint/hadolint/tar.gz/refs/tags/v2.12.0"
+    ),
+    "checkstyle-10.26.1-source.tar.gz": (
+        "https://codeload.github.com/checkstyle/checkstyle/tar.gz/refs/tags/checkstyle-10.26.1"
+    ),
+}
+
+
+def fetch(url: str, target: Path) -> None:
+    for attempt in range(4):
+        try:
+            with urlopen(url, timeout=90) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+            return
+        except (HTTPError, URLError, TimeoutError):
+            if attempt == 3:
+                raise
+            time.sleep(2**attempt)
+
+
+def snapshot_json(path: str) -> Any:
+    for attempt in range(4):
+        try:
+            with urlopen(f"{SNAPSHOT}{path}", timeout=45) as response:
+                return json.load(response)
+        except (HTTPError, URLError, TimeoutError):
+            if attempt == 3:
+                raise
+            time.sleep(2**attempt)
+
+
+def snapshot_file(directory: Path, digest: str) -> str:
+    info = snapshot_json(f"/mr/file/{digest}/info")["result"][0]
+    name = info["name"]
+    if Path(name).name != name:
+        raise ValueError(f"invalid snapshot filename: {name}")
+    target = directory / name
+    if not target.is_file() or target.stat().st_size != info["size"]:
+        fetch(f"{SNAPSHOT}/file/{digest}", target)
+    with target.open("rb") as source:
+        matched = hashlib.file_digest(source, "sha1").hexdigest() == digest
+    if not matched:
+        target.unlink()
+        raise ValueError(f"source content mismatch for {directory.name}: {name}")
+    return name
+
+
+def fetch_package(package: str, version: str, cache: Path) -> Path:
+    directory = cache / package / version
+    if (directory / ".complete").exists():
+        return directory
+    directory.mkdir(parents=True, exist_ok=True)
+    entries = snapshot_json(
+        f"/mr/package/{quote(package, safe='')}/{quote(version, safe='')}/srcfiles"
+    )
+    digests = [entry["hash"] for entry in entries["result"]]
+    if len(digests) > 32:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            names = list(pool.map(lambda digest: snapshot_file(directory, digest), digests))
+    else:
+        names = [snapshot_file(directory, digest) for digest in digests]
+    if not any(name.endswith(".dsc") for name in names):
+        raise ValueError(f"no Debian control file for {package} {version}")
+    (directory / ".complete").touch()
+    return directory
+
+
+def mirror_sources(
+    cache: Path, wanted: set[tuple[str, str]]
+) -> dict[tuple[str, str], list[tuple[str, str, str]]]:
+    index = {}
+    cache.mkdir(parents=True, exist_ok=True)
+    for mirror, suite in MIRRORS:
+        metadata = cache / f"{suite}-Sources.xz"
+        fetch(f"{mirror}/dists/{suite}/main/source/Sources.xz", metadata)
+        with lzma.open(metadata, "rt", encoding="utf-8") as source:
+            for record in source.read().split("\n\n"):
+                fields: dict[str, str] = {}
+                key = ""
+                for line in record.splitlines():
+                    if line.startswith(" ") and key == "Checksums-Sha256":
+                        fields[key] += "\n" + line.strip()
+                    elif not line.startswith((" ", "\t")):
+                        key, _, value = line.partition(": ")
+                        if key in {"Package", "Version", "Directory", "Checksums-Sha256"}:
+                            fields[key] = value
+                identity = (fields.get("Package", ""), fields.get("Version", ""))
+                if identity not in wanted or "Checksums-Sha256" not in fields:
+                    continue
+                files = []
+                for line in fields["Checksums-Sha256"].strip().splitlines():
+                    digest, _, name = line.split()
+                    files.append((f"{mirror}/{fields['Directory']}/{name}", name, digest))
+                index[identity] = files
+    return index
+
+
+def mirror_file(directory: Path, entry: tuple[str, str, str]) -> bool:
+    url, name, digest = entry
+    target = directory / name
+    if not target.is_file():
+        try:
+            fetch(url, target)
+        except OSError:
+            return False
+    with target.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() == digest:
+            return True
+    target.unlink()
+    return False
+
+
+def collect_package(
+    package: str, version: str, cache: Path, mirror: list[tuple[str, str, str]]
+) -> Path:
+    directory = cache / package / version
+    if not mirror or (directory / ".complete").exists():
+        return fetch_package(package, version, cache)
+    directory.mkdir(parents=True, exist_ok=True)
+    if len(mirror) > 32:
+        # Multi-component source packages can contain hundreds of small files.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            matches = all(pool.map(lambda entry: mirror_file(directory, entry), mirror))
+    else:
+        matches = all(mirror_file(directory, entry) for entry in mirror)
+    if not matches:
+        return fetch_package(package, version, cache)
+    (directory / ".complete").touch()
+    return directory
+
+
+def save_sources(dirs: list[Path], output: Path, cache: Path) -> None:
+    group: list[Path] = []
+    size = 0
+    number = 1
+    for directory in dirs:
+        length = sum(item.stat().st_size + 2048 for item in directory.iterdir())
+        if size + length > MAX_ARCHIVE_BYTES and group:
+            write_archive(output, number, group, cache)
+            group = []
+            size = 0
+            number += 1
+        group.append(directory)
+        size += length
+    if group:
+        write_archive(output, number, group, cache)
+
+
+def write_archive(output: Path, number: int, group: list[Path], cache: Path) -> None:
+    target = output / f"debian-sources-{number:02d}.tar"
+    with tarfile.open(target, "w") as bundle:
+        for directory in group:
+            for file in sorted(directory.iterdir()):
+                if file.name != ".complete":
+                    bundle.add(file, arcname=file.relative_to(cache))
+    print(f"{target.name}\t{target.stat().st_size:,} bytes", flush=True)
+
+
+def collect(args: argparse.Namespace) -> None:
+    args.output.mkdir(parents=True, exist_ok=True)
+    packages = set()
+    for profile in LOCAL_IMAGES:
+        image = getattr(args, profile.replace("-", "_"))
+        rows = subprocess.check_output(
+            [
+                "docker",
+                "run",
+                "--pull",
+                "never",
+                "--network",
+                "none",
+                "--rm",
+                image,
+                "dpkg-query",
+                "-W",
+                f"-f={PACKAGE_FIELDS}",
+            ],
+            text=True,
+        )
+        (args.output / f"{profile}-debian-packages.tsv").write_text(
+            "binary_package\tbinary_version\tsource_package\tsource_version\n" + rows,
+            encoding="utf-8",
+        )
+        for line in rows.splitlines():
+            _, _, name, version = line.split("\t")
+            packages.add((name, version))
+
+    print(f"Fetching {len(packages)} Debian source package versions", flush=True)
+    try:
+        uncached = {
+            (name, version)
+            for name, version in packages
+            if not (args.cache / name / version / ".complete").is_file()
+        }
+        index = mirror_sources(args.cache, uncached) if uncached else {}
+    except (OSError, ValueError) as error:
+        print(f"Mirror index unavailable, using Debian Snapshot: {error}", flush=True)
+        index = {}
+    dirs = []
+    failures = []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        pending = {
+            pool.submit(
+                collect_package, name, version, args.cache, index.get((name, version), [])
+            ): (name, version)
+            for name, version in packages
+        }
+        for index, result in enumerate(as_completed(pending), 1):
+            try:
+                dirs.append(result.result())
+            except (OSError, ValueError) as error:
+                name, version = pending[result]
+                failures.append(f"{name} {version}: {error}")
+            if index % 25 == 0:
+                print(f"{index}/{len(packages)} packages processed", flush=True)
+    if failures:
+        raise RuntimeError("Unavailable Debian sources:\n" + "\n".join(sorted(failures)))
+    save_sources(sorted(dirs), args.output, args.cache)
+    for name, url in UPSTREAM_SOURCES.items():
+        fetch(url, args.output / name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, required=True)
+    for profile, image in LOCAL_IMAGES.items():
+        parser.add_argument(f"--{profile}", default=image)
+    try:
+        collect(parser.parse_args())
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

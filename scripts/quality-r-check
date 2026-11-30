@@ -1,0 +1,11 @@
+#!/usr/bin/env Rscript
+options(lintr.cache = FALSE)
+failed <- FALSE
+for (path in commandArgs(trailingOnly = TRUE)) {
+  lints <- lintr::lint(path)
+  if (length(lints)) {
+    print(lints)
+    failed <- TRUE
+  }
+}
+quit(status = as.integer(failed))

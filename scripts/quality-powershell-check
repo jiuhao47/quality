@@ -1,0 +1,2 @@
+#!/bin/sh
+exec pwsh -NoLogo -NoProfile -NonInteractive -File /opt/powershell/quality-check.ps1 "$@"

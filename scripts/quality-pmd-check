@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+list=$(mktemp)
+trap 'rm -f "$list"' EXIT
+printf '%s\n' "$@" >"$list"
+exec_status=0
+pmd check --no-cache --no-progress --file-list "$list" \
+	--rulesets category/apex/bestpractices.xml --format text || exec_status=$?
+exit "$exec_status"

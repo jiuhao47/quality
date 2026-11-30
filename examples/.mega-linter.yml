@@ -1,0 +1,9 @@
+ENABLE_LINTERS:
+  - PYTHON_RUFF
+  - PYTHON_RUFF_FORMAT
+APPLY_FIXES: none
+FORMATTERS_DISABLE_ERRORS: false
+PRE_COMMANDS:
+  - command: 'ruff --version | grep -Fx "ruff 0.14.2"'
+    cwd: workspace
+    continue_if_failed: false

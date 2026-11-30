@@ -1,0 +1,189 @@
+# Quality
+
+Check and format the files your coding agent just edited. Install the formats
+and checks you use, then run them locally with versioned Docker components.
+
+Requires Linux x86-64, Python 3.11+, and a local Docker Engine.
+
+```sh
+curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.0.1/install.sh &&
+  sh install.sh --agents codex,claude-code,opencode
+```
+
+Without `--tools`, the installer provides Core: text and syntax checks, Ruff,
+gofmt, and shfmt. `--with-full` or `quality tools add full` installs every component.
+Installed components and shared OCI layers are reused.
+
+## Install the tools you use
+
+| Capability                                                            | Tools                                                           |
+| --------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `markdown`, `json`, `yaml`, `javascript`, `typescript`, `css`, `html` | Shared Prettier component                                       |
+| `rust`                                                                | Rustfmt, using the project's Cargo edition                      |
+| `cpp`                                                                 | clang-format                                                    |
+| `java`                                                                | google-java-format and Java runtime                             |
+| `python:types`                                                        | Pyright                                                         |
+| `javascript:lint`                                                     | ESLint with the project's configuration                         |
+| `typescript:types`                                                    | TypeScript compiler with `tsconfig.json` and project references |
+| `go:analysis`                                                         | Go SDK, Go vet, Staticcheck                                     |
+| `rust:analysis`                                                       | Cargo, Rust compiler, Clippy, and the shared Rustfmt libraries  |
+| `cpp:analysis`, `shell:lint`, `yaml:lint`                             | cppcheck, ShellCheck, and yamllint, installed independently     |
+| `markdown:lint`, `dockerfile:lint`                                    | markdownlint and Hadolint, installed independently              |
+| `github-actions:lint`                                                 | actionlint and zizmor                                           |
+| `vue`, `graphql`, `graphql:check`                                     | Prettier formatting and GraphQL syntax/format checks            |
+| `java:lint`, `sql:lint`                                               | Checkstyle and SQLFluff                                         |
+| `lua`, `kotlin`, `scala`                                              | StyLua/Luacheck, ktlint, and Scalafmt                           |
+| `csharp:lint`, `vbnet:lint`                                           | .NET whitespace and formatting diagnostics                      |
+| `php:lint`, `ruby:lint`, `perl:lint`                                  | PHP_CodeSniffer, RuboCop, and Perl::Critic                      |
+| `dart:analysis`, `swift:lint`, `powershell:lint`                      | Dart Analyzer, SwiftLint, and the PowerShell syntax parser      |
+| `clojure:lint`, `groovy:lint`, `r:lint`, `raku:lint`                  | clj-kondo, npm-groovy-lint, lintr, and Raku syntax checking     |
+| `salesforce:lint`                                                     | PMD for Apex `.cls` and `.trigger` files                        |
+| `protobuf:lint`, `xml:lint`, `dotenv:lint`                            | protolint, xmllint, and dotenv-linter                           |
+| `terraform`, `schema:check`, `kubernetes:check`                       | OpenTofu formatting, JSON Schema, and Kubernetes object checks  |
+
+```sh
+quality tools list
+quality tools add cpp java
+quality tools add rust:analysis
+```
+
+For offline installation, keep the release bundle and desired image archives
+in one directory:
+
+```sh
+sh install.sh --bundle ./quality-linux-x86_64.tar.gz --tools cpp,java
+quality tools add rust:analysis --from /path/to/release-assets
+```
+
+## Check a local change
+
+```sh
+quality quick -- src/app.py README.md src/main.cpp
+quality quick --fix --json -- src/app.py README.md src/main.cpp
+quality check --capability rust:analysis -- crate/src/lib.rs
+quality lint-all -- go-service/main.go
+```
+
+Pass files relative to the project or worktree root and quote paths with spaces.
+Use `--project /path/to/project` before the subcommand to target another checkout.
+Quality groups the requested work by installed image and returns one report.
+Ordinary checks use read-only project mounts and run without network by default.
+
+`quick` supports JavaScript modules (`.mjs`, `.cjs`), TypeScript modules (`.mts`,
+`.cts`), MDX, JSONC, `.htm`, and the `.cxx`, `.hh`, and `.hxx` C++ extensions.
+Core also formats `.bash` files and extensionless scripts with a Shell shebang.
+
+`quick --fix` verifies coverage for the entire selection before any formatter
+writes. Results use these exit codes:
+
+- **0** means the requested checks ran and passed.
+- **1** means the checks found issues.
+- **2** means coverage is incomplete. JSON includes `missing_components` with
+  affected files or module manifests and the installation command.
+
+| Command                            | Scope                                                                   |
+| ---------------------------------- | ----------------------------------------------------------------------- |
+| `quick` / `quick --fix`            | File-level checks and formatting for explicit paths                     |
+| `format-check` / `format`          | Formatting only, with file and directory selection                      |
+| `check`                            | Text and syntax checks, Ruff, Pyright, and Rust format checks           |
+| `check --capability NAME`          | A specific analysis or lint check. Repeat the option to select more.    |
+| `lint-all`                         | All checks applicable to the selection, including module-level analysis |
+| `hygiene`, `type-check`, `go-vet`  | Text and syntax checks, Pyright, or Go vet                              |
+| `tools list`, `doctor`, `versions` | Component inventory, install health, and installed tool versions        |
+
+`check`, `lint-all`, and the formatting commands accept directories and discover
+project files when paths are omitted. Set project exclusions in `quality.toml`:
+
+```toml
+[quality]
+exclude = ["external", "docs/archive", "tests/fixtures/malformed.json"]
+```
+
+Tools use native project settings. Type checks and compiled-language analysis
+still need the project's dependencies. Cargo Clippy uses `--locked`.
+The [MegaLinter example](examples/.mega-linter.yml) shows how to pair local
+checks with CI using the same Ruff rules and version.
+
+### JavaScript and TypeScript analysis
+
+Install the optional components and run the checks:
+
+```sh
+quality tools add javascript:lint typescript:types
+quality check --capability javascript:lint -- src/app.mjs
+quality check --capability typescript:types -- src/app.ts
+```
+
+ESLint uses `eslint.config.*`, a file-based `.eslintrc` configuration, or
+`package.json` with `eslintConfig`. It can lint TypeScript and Vue when the
+project configures the corresponding parsers. TypeScript
+uses the nearest `tsconfig.json`, or the `tsconfig*.json` file you pass in, and
+resolves project references without leaving generated files. Both checks use
+the project's installed tool and dependencies when present. `lint-all` applies
+these checks to selected files with applicable configs. `quick` still uses
+Prettier for JavaScript and TypeScript formatting.
+
+### Optional language and schema checks
+
+Install the components you want, then select the files changed in your task.
+
+```sh
+quality tools add sql lua java:lint terraform
+quality check --capability sql:lint -- migrations/001.sql
+quality --component sql run sqlfluff format migrations/001.sql
+quality check --capability java:lint -- src/Main.java
+quality quick --fix -- nvim/init.lua modules/network/main.tf
+```
+
+Use the project's `.sqlfluff` or `pyproject.toml` to set the SQL dialect.
+Checkstyle discovers `checkstyle.xml`, `config/checkstyle/checkstyle.xml`, and
+`.checkstyle.xml`. Explicit `java:lint` uses Checkstyle's Sun rules when no
+project config is found. Scala uses the project's `.scalafmt.conf` with the
+bundled Scalafmt version. Format-only checkers are listed in `tools list`.
+
+Bind JSON, YAML, or Kubernetes files to schemas stored in your project when you
+want validation to run offline. The first matching pattern supplies the schema
+file or directory, and kubeconform resolves names such as `configmap-v1.json`.
+
+```toml
+[quality.schemas]
+"config/*.yaml" = "schemas/settings.json"
+
+[quality.kubernetes]
+"deploy/*.yaml" = "schemas/kubernetes"
+```
+
+```sh
+quality tools add schema kubernetes
+quality check --capability schema:check -- config/local.yaml
+quality check --capability kubernetes:check -- deploy/service.yaml
+```
+
+## Run tools directly
+
+`run` and `shell` use the Core image by default. Select an installed component or
+give an explicit Docker image:
+
+```sh
+quality --component java run google-java-format --version
+quality --component go:analysis shell
+quality --image my-quality-image:local shell
+```
+
+## Build and package
+
+```sh
+./quality build-core
+./quality tools add cpp java rust
+./quality build
+QUALITY_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v
+python3 scripts/package-release.py --output dist/v0.0.1
+python3 scripts/debian-sources.py --output dist/v0.0.1 --cache /tmp/quality-sources
+```
+
+`./quality build` builds every release component. To publish immutable
+references, add `--push-registry ghcr.io/OWNER/quality` to the package command.
+Upload the versioned archives, installer bundle, and corresponding sources.
+See [third-party software](THIRD_PARTY.md) for source and license locations.
+
+Quality is Apache-2.0. See the [license](LICENSE) and [origin](ORIGIN.md).
