@@ -1,3 +1,3 @@
 # TODO
 
-- [ ] Support MCP (Model Context Protocol) so agents can run Quality checks and formatting.
+- [x] Support MCP scope previews, read-only checks and opt-in formatting in v0.0.2.

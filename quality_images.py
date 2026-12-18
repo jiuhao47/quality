@@ -18,7 +18,7 @@ from typing import TypedDict
 import urllib.request
 
 TOOL_ROOT = Path(__file__).resolve().parent
-VERSION = "0.0.1"
+VERSION = "0.0.2"
 RELEASE_FILE = TOOL_ROOT / "release-images.json"
 
 PRETTIER_FORMATS = {

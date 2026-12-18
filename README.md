@@ -6,13 +6,102 @@ and checks you use, then run them locally with versioned Docker components.
 Requires Linux x86-64, Python 3.11+, and a local Docker Engine.
 
 ```sh
-curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.0.1/install.sh &&
+curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.0.2/install.sh &&
   sh install.sh --agents codex,claude-code,opencode
 ```
 
 Without `--tools`, the installer provides Core: text and syntax checks, Ruff,
 gofmt, and shfmt. `--with-full` or `quality tools add full` installs every component.
 Installed components and shared OCI layers are reused.
+
+## Use Quality with an agent
+
+Run `quality --project /absolute/project mcp` as a local stdio server.
+The client starts the process. Python's standard library is sufficient.
+Bind each server to a trusted workspace. For example, register a read-only
+server in Codex with the following command.
+
+```sh
+codex mcp add quality -- quality --project /absolute/project mcp
+```
+
+For clients with JSON configuration, use a command and argument array.
+Replace the path with your own. The installer option `--agents` installs
+a Skill and leaves MCP client configuration alone. Upgrades preserve
+existing Skill files. See the [current Skill](skills/local-quality/SKILL.md)
+for the new commands.
+
+```json
+{
+  "mcpServers": {
+    "quality": {
+      "command": "quality",
+      "args": ["--project", "/absolute/project", "mcp"]
+    }
+  }
+}
+```
+
+| MCP tool         | Use                                                                                            | Example arguments                                  |
+| ---------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `quality_check`  | Check files directly, using `quick` by default                                                 | `{"files":["app.py","docs/User Guide.md"]}`        |
+| `quality_plan`   | Preview files, applicable checks, module coverage and discovered configurations without Docker | `{"files":["crate/src/lib.rs"],"mode":"lint-all"}` |
+| `quality_format` | Format explicit files and run quick checks in one worktree                                     | `{"files":["app.py"]}`                             |
+
+To expose `quality_format`, append `--allow-format` after `mcp`. Require
+approval for edits in your client. The server accepts no shell commands,
+network switches, image overrides or project overrides from tool arguments.
+Tools may load project configuration or plugins, so use trusted projects.
+Read-only checks mount the project read-only. Host image downloads follow
+your Docker profile.
+
+For checks and previews, choose `quick`, `format-check`, `check`, `hygiene`,
+`type-check`, `go-vet` or `lint-all` as the mode. For specific checks, use
+`{"files":["app.py"],"capabilities":["python:types"]}` to select `check`
+mode. The resource `quality://capabilities` lists accepted names.
+
+Clients can request progress notifications with a progress token. Successful
+checks normally return just `{"status":"passed","checked":2}`. Findings
+return `issues`. Skipped files, missing components and environment blockers
+make coverage `incomplete` and set `isError`. A missing import may need
+investigation in the project's own environment. The summary shows up to ten
+diagnostics of each kind per worktree. Read the returned `report_uri` via
+`resources/read` for full details. The process retains the eight most recent
+such reports in memory. Clients without resource support can pass
+`"details":true` on a check or format call.
+
+### Preview scope or request a compact CLI report
+
+```sh
+quality --project /absolute/project plan --json -- app.py README.md
+quality --project /absolute/project quick --compact --progress -- app.py README.md
+quality --project /absolute/project check --compact --details --capability python:types -- app.py
+```
+
+MCP, `plan` and `--compact` require explicit files. They resolve paths under
+the chosen root and group files by the nearest nested Git repository or
+worktree. Files outside the root, symlinks, excluded files and empty
+selections produce incomplete coverage. Read-only checks still run on
+eligible files. Writes require one worktree and a formatter for every selected
+file. A preview reports configuration files found on disk. Native ignore rules and component
+availability are verified during execution. The existing `--json` reports
+and directory-based CLI commands remain available.
+
+When the same project has a different absolute path in a client container,
+supply a trusted alias at startup. For example,
+`quality --project /host/app mcp --path-alias /client/app` maps
+`/client/app/src/main.py` to `/host/app/src/main.py`. The same option works
+after `plan` and with `--compact`. It does not start the client container
+or install its dependencies.
+
+Optionally document project checks in `quality.toml`. Plans display these
+instructions as project-provided text. Quality never executes them or claims
+they passed.
+
+```toml
+[quality]
+verification = ["Run the integration suite with the project's Python environment."]
+```
 
 ## Install the tools you use
 
@@ -210,8 +299,8 @@ Use absolute paths.
 ./quality tools add cpp java rust
 ./quality build
 QUALITY_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v
-python3 scripts/package-release.py --output dist/v0.0.1
-python3 scripts/debian-sources.py --output dist/v0.0.1 --cache /tmp/quality-sources
+python3 scripts/package-release.py --output dist/v0.0.2
+python3 scripts/debian-sources.py --output dist/v0.0.2 --cache /tmp/quality-sources
 ```
 
 `./quality build` builds every release component. Use `./quality build COMPONENT`

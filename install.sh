@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=0.0.1
+version=0.0.2
 base="https://github.com/jiuhao47/quality/releases/download/v$version"
 if [ "${1:-}" = --help ]; then
 	printf '%s\n' 'Usage: sh install.sh [--with-full] [--tools markdown,rust] [--agents codex,claude-code,opencode]'
