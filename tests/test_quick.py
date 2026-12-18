@@ -76,6 +76,37 @@ class QuickCliTests(unittest.TestCase):
             self.assertEqual(command[-4:], ["docker", "--host", "unix:///run/example.sock", "info"])
             self.assertIsNone(quality_images.docker_cache("work"))
 
+    def test_only_requested_checks_can_auto_install_a_pinned_component(self):
+        release: dict[str, quality_images.ImageSpec] = {
+            "core": {
+                "tag": "quality-core:example",
+                "id": "sha256:example",
+                "config_id": "sha256:example",
+                "archive": "core.tar.gz",
+                "sha256": "example",
+                "url": "https://example.org/core.tar.gz",
+                "pull": "",
+            }
+        }
+        with (
+            patch.object(quality_images, "docker_settings") as settings,
+            patch.object(quality_images, "inspect_image", return_value=None) as inspect,
+            patch.object(quality_images, "provision_images") as provision,
+        ):
+            settings.return_value = quality_images.DockerSettings(socket="/run/example.sock")
+            self.assertIsNone(quality_images.runtime_image("core", release, fetch=True))
+            settings.return_value = quality_images.DockerSettings(
+                socket="/run/example.sock", auto_install=True
+            )
+            self.assertIsNone(quality_images.runtime_image("core", release))
+            self.assertIsNone(quality_images.runtime_image("core", {}, fetch=True))
+            provision.assert_not_called()
+            inspect.side_effect = [None, None, "sha256:example"]
+            self.assertEqual(
+                quality_images.runtime_image("core", release, fetch=True), "sha256:example"
+            )
+            provision.assert_called_once_with(["core"], release, quiet_stdout=True)
+
 
 @unittest.skipUnless(os.environ.get("QUALITY_DOCKER_TESTS") == "1", "set QUALITY_DOCKER_TESTS=1")
 class QuickDockerTests(unittest.TestCase):

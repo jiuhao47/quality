@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -97,6 +98,8 @@ class DockerSettings:
     prepare: str = ""
     data_root: str = ""
     cache_root: str = ""
+    manifest: str = ""
+    auto_install: bool = False
 
 
 @cache
@@ -115,14 +118,14 @@ def docker_settings() -> DockerSettings | None:
     except TypeError as error:
         raise ValueError(f"invalid Quality Docker configuration {path}: {error}") from error
 
-    for name in ("socket", "prepare", "data_root", "cache_root"):
+    for name in ("socket", "prepare", "data_root", "cache_root", "manifest"):
         value = getattr(settings, name)
         if value == "" and name != "socket":
             continue
         if not isinstance(value, str) or not Path(value).is_absolute():
             raise ValueError(f"{path}: {name} must be an absolute path")
-    if not isinstance(settings.user, str):
-        raise ValueError(f"{path}: expected a user string")
+    if not isinstance(settings.user, str) or not isinstance(settings.auto_install, bool):
+        raise ValueError(f"{path}: expected a user string and an auto_install boolean")
     if settings.prepare:
         result = subprocess.run(
             [settings.prepare, settings.socket],
@@ -175,13 +178,27 @@ def release_output(output: Path | None) -> Path:
     return Path(settings.cache_root) / "release-staging" / f"v{VERSION}"
 
 
-def release_manifest(path: Path = RELEASE_FILE) -> dict[str, ImageSpec]:
+def release_manifest(path: Path = RELEASE_FILE, *, checkout: bool = False) -> dict[str, ImageSpec]:
     if not path.is_file():
         return {}
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest["version"] != VERSION:
+        if checkout:
+            return {}
         raise ValueError("installation version mismatch; rerun the release installer")
     return {profile: manifest[profile] for profile in PROFILES if profile in manifest}
+
+
+def available_release() -> dict[str, ImageSpec]:
+    if RELEASE_FILE.is_file():
+        return release_manifest()
+    settings = docker_settings()
+    if not settings or not settings.manifest:
+        return {}
+    manifest = Path(settings.manifest)
+    if not manifest.is_file():
+        raise ValueError(f"Quality image manifest is missing: {manifest}")
+    return release_manifest(manifest, checkout=True)
 
 
 def install_profiles(names: Iterable[str]) -> list[str]:
@@ -215,12 +232,14 @@ def archive_image_ids(spec: ImageSpec) -> tuple[str, ...]:
     return tuple(dict.fromkeys((spec["id"], spec.get("config_id", spec["id"]))))
 
 
-def installed_image(profile: str, release: dict[str, ImageSpec]) -> str | None:
+def installed_image(
+    profile: str, release: dict[str, ImageSpec], *, prefer_local: bool = False
+) -> str | None:
     for candidate in (profile, PROFILE_PROVIDERS.get(profile)):
         if not candidate:
             continue
         spec = release.get(candidate)
-        if not spec and not release:
+        if prefer_local or not release:
             reference = inspect_image(LOCAL_IMAGES[candidate])
             if reference:
                 return reference
@@ -234,6 +253,18 @@ def installed_image(profile: str, release: dict[str, ImageSpec]) -> str | None:
             if image:
                 return image
     return None
+
+
+def runtime_image(
+    profile: str, release: dict[str, ImageSpec], *, fetch: bool = False
+) -> str | None:
+    settings = docker_settings()
+    prefer_local = not RELEASE_FILE.is_file()
+    image = installed_image(profile, release, prefer_local=prefer_local)
+    if image is None and fetch and settings and settings.auto_install and profile in release:
+        provision_images([profile], release, quiet_stdout=True)
+        return installed_image(profile, release)
+    return image
 
 
 def build_image(profile: str, image: str | None = None) -> None:
@@ -251,7 +282,7 @@ def build_image(profile: str, image: str | None = None) -> None:
     )
 
 
-def load_archive(spec: ImageSpec, archive: Path) -> None:
+def load_archive(spec: ImageSpec, archive: Path, *, to_stderr: bool = False) -> None:
     with archive.open("rb") as source:
         checksum = hashlib.file_digest(source, "sha256").hexdigest()
     if checksum != spec["sha256"]:
@@ -260,20 +291,29 @@ def load_archive(spec: ImageSpec, archive: Path) -> None:
     existing_tag = inspect_image(spec["tag"])
     if existing_tag and existing_tag not in identities:
         raise ValueError(f"image tag {spec['tag']} already points elsewhere; rename it and retry")
-    subprocess.run(docker_command("image", "load", "--input", str(archive)), check=True)
+    subprocess.run(
+        docker_command("image", "load", "--input", str(archive)),
+        stdout=sys.stderr if to_stderr else None,
+        check=True,
+    )
     if inspect_image(spec["tag"]) not in identities:
         raise ValueError(f"loaded image {spec['tag']} does not match the release")
 
 
 def provision_images(
-    profiles: Iterable[str], release: dict[str, ImageSpec], archive_dir: Path | None = None
+    profiles: Iterable[str],
+    release: dict[str, ImageSpec],
+    archive_dir: Path | None = None,
+    *,
+    quiet_stdout: bool = False,
 ) -> None:
+    output = sys.stderr if quiet_stdout else sys.stdout
     for profile in profiles:
         if release and profile not in release:
             raise ValueError(f"component {profile!r} is unavailable in this release")
         present = installed_image(profile, release)
         if present:
-            print(f"{profile} · already installed", flush=True)
+            print(f"{profile} · already installed", file=output, flush=True)
             continue
         if not release:
             if archive_dir is not None:
@@ -282,9 +322,13 @@ def provision_images(
             continue
         spec = release[profile]
         if archive_dir is not None:
-            load_archive(spec, archive_dir / spec["archive"])
+            load_archive(spec, archive_dir / spec["archive"], to_stderr=quiet_stdout)
         elif spec.get("pull"):
-            subprocess.run(docker_command("image", "pull", spec["pull"]), check=True)
+            subprocess.run(
+                docker_command("image", "pull", spec["pull"]),
+                stdout=sys.stderr if quiet_stdout else None,
+                check=True,
+            )
             if not inspect_image(spec["pull"]):
                 raise ValueError(f"could not verify the pulled image for {profile}")
         else:
@@ -292,10 +336,10 @@ def provision_images(
                 prefix="quality-image-", dir=docker_cache("downloads")
             ) as directory:
                 archive = Path(directory) / spec["archive"]
-                print(f"Downloading {archive.name}", flush=True)
+                print(f"Downloading {archive.name}", file=output, flush=True)
                 with (
                     urllib.request.urlopen(spec["url"], timeout=60) as response,
                     archive.open("wb") as target,
                 ):
                     shutil.copyfileobj(response, target)
-                load_archive(spec, archive)
+                load_archive(spec, archive, to_stderr=quiet_stdout)

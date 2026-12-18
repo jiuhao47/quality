@@ -114,7 +114,8 @@ class ProjectTests(unittest.TestCase):
             (root / "go.mod").write_text("module example.com/quality\n")
             (root / "a.go").write_text("package main\n")
             with (
-                patch.object(quality, "installed_image", return_value=None) as images,
+                patch.object(quality, "available_release", return_value={}),
+                patch.object(quality, "runtime_image", return_value=None) as images,
                 patch.object(quality.subprocess, "run") as run,
                 contextlib.redirect_stdout(io.StringIO()) as output,
             ):
@@ -142,8 +143,8 @@ class ProjectTests(unittest.TestCase):
             )
             with patch.object(
                 quality,
-                "installed_image",
-                side_effect=lambda profile, _: "core-id" if profile == "core" else None,
+                "runtime_image",
+                side_effect=lambda profile, _, **options: "core-id" if profile == "core" else None,
             ):
                 jobs, without = quality.route_quick(args, quality.Project(root), report, {})
             self.assertEqual(jobs, {"core-id": args.paths})

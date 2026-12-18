@@ -196,6 +196,12 @@ Use absolute paths.
 - `cache_root` holds temporary work and downloads. It also supplies defaults
   for release staging (`release-staging/vVERSION`) and source caching
   (`debian-sources`). Explicit script arguments take precedence.
+- `manifest` points a source checkout at a trusted `release-images.json` of
+  the same version. Local builds take precedence. Installed releases always
+  use their bundled manifest.
+- `auto_install = true` allows checks, formatting, `run` and `shell` to fetch
+  missing components from the manifest. This is off by default. Downloads
+  run on the host, independently of the container network setting.
 
 ## Build and package
 

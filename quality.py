@@ -34,15 +34,15 @@ from quality_images import (
     TOOL_ROOT,
     VERSION,
     ImageSpec,
+    available_release,
     build_image,
     docker_cache,
     docker_command,
     docker_settings,
     inspect_image,
     install_profiles,
-    installed_image,
     provision_images,
-    release_manifest,
+    runtime_image,
 )
 
 EXCLUDED_PARTS = {
@@ -848,10 +848,10 @@ def doctor(args: argparse.Namespace) -> int:
     if settings and settings.data_root and Path(root) != Path(settings.data_root):
         print(f"Expected Quality Docker data root {settings.data_root}")
         return 1
-    release = release_manifest()
+    release = available_release()
     healthy = True
     for profile in ("core",) if args.image else CAPABILITIES:
-        image = inspect_image(args.image) if args.image else installed_image(profile, release)
+        image = inspect_image(args.image) if args.image else runtime_image(profile, release)
         if image is None:
             print(f"{profile} · missing · {image_hint(profile)}")
             healthy = healthy and profile != "core"
@@ -1334,7 +1334,7 @@ def run_checks(args: argparse.Namespace, project: Project, release: dict[str, Im
             continue
         profile = check_profile(kind)
         if profile not in refs:
-            refs[profile] = override or installed_image(profile, release)
+            refs[profile] = override or runtime_image(profile, release, fetch=True)
         image = refs[profile]
         if image:
             groups.setdefault(image, []).append({"kind": kind, "files": files})
@@ -1563,7 +1563,7 @@ def route_quick(
 
     def image_for(profile: str) -> str | None:
         if profile not in resolved:
-            resolved[profile] = installed_image(profile, release)
+            resolved[profile] = runtime_image(profile, release, fetch=True)
         return resolved[profile]
 
     assignments: dict[Path, str | None] = {}
@@ -1627,32 +1627,32 @@ def tools_command(paths: list[str]) -> int:
     args = parser.parse_args(paths)
     if shutil.which("docker") is None:
         raise RuntimeError("Docker CLI unavailable; run 'quality doctor'")
-    release = release_manifest()
+    release = available_release()
     if args.action == "add":
         provision_images(install_profiles(args.names), release, args.archive_dir)
     else:
         for profile, capabilities in CAPABILITIES.items():
-            present = installed_image(profile, release)
+            present = runtime_image(profile, release)
             status = "installed" if present else "available"
             print(f"{profile:<19} {status:<10} {' '.join(capabilities)}")
     return 0
 
 
 def container(args: argparse.Namespace) -> int:
-    release = release_manifest()
     if args.command == "build-core":
         build_image("core", args.image)
         return 0
     if args.command == "build":
         if args.image:
             raise ValueError("use build-core or select a Docker build target to set an image tag")
-        if release:
+        if RELEASE_FILE.is_file():
             raise ValueError("build requires a source checkout; use 'quality tools add full'")
         for profile in install_profiles(args.paths) if args.paths else CAPABILITIES:
             build_image(profile)
         return 0
     if shutil.which("docker") is None:
         raise RuntimeError("Docker CLI unavailable; run 'quality doctor'")
+    release = available_release()
     project = Path(args.project).resolve()
     if not project.is_dir():
         raise ValueError(f"project directory does not exist: {project}")
@@ -1685,7 +1685,7 @@ def container(args: argparse.Namespace) -> int:
         custom = requested_image(args.image) if args.image else None
         status = 0
         for version_profile in profiles:
-            image = custom or installed_image(version_profile, release)
+            image = custom or runtime_image(version_profile, release)
             if not image and args.component:
                 raise ValueError(image_hint(version_profile))
             if image:
@@ -1695,7 +1695,9 @@ def container(args: argparse.Namespace) -> int:
                     status = max(status, subprocess.call([*docker, *cmd]))
         return status
 
-    image = requested_image(args.image) if args.image else installed_image(profile, release)
+    image = (
+        requested_image(args.image) if args.image else runtime_image(profile, release, fetch=True)
+    )
     if not image:
         raise RuntimeError(f"image for {profile} is unavailable; {image_hint(profile)}")
     if args.command == "run":
