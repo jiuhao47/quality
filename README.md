@@ -181,7 +181,8 @@ python3 scripts/package-release.py --output dist/v0.0.1
 python3 scripts/debian-sources.py --output dist/v0.0.1 --cache /tmp/quality-sources
 ```
 
-`./quality build` builds every release component. To publish immutable
+`./quality build` builds every release component. Use `./quality build COMPONENT`
+to rebuild a single component. To publish immutable
 references, add `--push-registry ghcr.io/OWNER/quality` to the package command.
 Upload the versioned archives, installer bundle, and corresponding sources.
 See [third-party software](THIRD_PARTY.md) for source and license locations.

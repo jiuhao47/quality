@@ -154,6 +154,18 @@ class ProjectTests(unittest.TestCase):
                 ],
             )
 
+    def test_build_selects_unique_components_before_building(self):
+        with patch.object(quality, "build_image") as build:
+            self.assertEqual(quality.main(["build", "json", "markdown", "python:types"]), 0)
+            self.assertEqual(
+                [call.args for call in build.call_args_list], [("prettier",), ("python-types",)]
+            )
+            build.reset_mock()
+            with contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(quality.main(["build", "core", "unknown-tool"]), 1)
+            self.assertIn("unknown component", error.getvalue())
+            build.assert_not_called()
+
     def test_format_aliases_and_full_install_are_deduplicated(self):
         self.assertEqual(
             quality.install_profiles(["markdown", "json", "rust", "python:types"]),

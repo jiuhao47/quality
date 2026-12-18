@@ -1637,7 +1637,7 @@ def container(args: argparse.Namespace) -> int:
             raise ValueError("use build-core or select a Docker build target to set an image tag")
         if release:
             raise ValueError("build requires a source checkout; use 'quality tools add full'")
-        for profile in CAPABILITIES:
+        for profile in install_profiles(args.paths) if args.paths else CAPABILITIES:
             build_image(profile)
         return 0
     if shutil.which("docker") is None:
