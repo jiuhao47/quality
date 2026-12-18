@@ -68,6 +68,11 @@ def package(output: Path, repository: str, images: dict[str, str], registry: str
 
     manifest = output / "release-images.json"
     manifest.write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+    write_bundle(output, repository)
+
+
+def write_bundle(output: Path, repository: str) -> None:
+    """Package the host CLI with the exported image manifest."""
     installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     installer = installer.replace(
         "https://github.com/jiuhao47/quality/releases",
@@ -79,6 +84,8 @@ def package(output: Path, repository: str, images: dict[str, str], registry: str
             "quality",
             "quality.py",
             "quality_images.py",
+            "quality_agent.py",
+            "quality_mcp.py",
             "quality-ts-check.cjs",
             "LICENSE",
             "ORIGIN.md",
@@ -87,7 +94,7 @@ def package(output: Path, repository: str, images: dict[str, str], registry: str
         ):
             bundle.add(ROOT / name, arcname=name)
         bundle.add(ROOT / "scripts/install.py", arcname="install.py")
-        bundle.add(manifest, arcname=manifest.name)
+        bundle.add(output / "release-images.json", arcname="release-images.json")
 
 
 if __name__ == "__main__":

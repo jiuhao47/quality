@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import TypedDict
 
@@ -172,7 +173,10 @@ QUICK_FORMATTERS = (
     (SCALA, ["scalafmt", "--mode", "any"], ["--test"], []),
     (DOTNET, DOTNET_FORMAT, ["--verify-no-changes", "--include"], ["--include"]),
 )
+CHECK_MODES = ("quick", "check", "hygiene", "format-check", "lint-all", "type-check", "go-vet")
 COMMANDS = (
+    "plan",
+    "mcp",
     "quick",
     "doctor",
     "tools",
@@ -246,6 +250,7 @@ class Project:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.excludes: list[str] = []
+        self.verification: list[str] = []
         self.schemas: dict[str, str] = {}
         self.kubernetes: dict[str, str] = {}
         config = self.root / "quality.toml"
@@ -253,6 +258,11 @@ class Project:
             settings = tomllib.loads(config.read_text(encoding="utf-8")).get("quality", {})
             if not isinstance(settings, dict):
                 raise ValueError("quality.toml requires a [quality] table")
+            self.verification = settings.get("verification", [])
+            if not isinstance(self.verification, list) or not all(
+                isinstance(entry, str) for entry in self.verification
+            ):
+                raise ValueError("quality.verification must be an array of project instructions")
             self.excludes = settings.get("exclude", [])
             if not isinstance(self.excludes, list) or not all(
                 isinstance(p, str) for p in self.excludes
@@ -435,7 +445,7 @@ class QuickReport:
             }
         )
 
-    def finish(self, as_json: bool, *, color: bool = False) -> int:
+    def data(self) -> dict:
         incomplete = (
             bool(self.missing_components)
             or any(file["status"] in {"skipped", "partial"} for file in self.files)
@@ -448,24 +458,24 @@ class QuickReport:
         partial = sum(file["status"] == "partial" for file in self.files)
         checked = len(self.files) - skipped - partial
         elapsed = round(time.monotonic() - self.start, 3)
+        return {
+            "version": VERSION,
+            "status": status,
+            "checked": checked,
+            "formatted": formatted,
+            "skipped": skipped,
+            "partial": partial,
+            "missing_components": self.missing_components,
+            "elapsed_seconds": elapsed,
+            "files": self.files,
+            "diagnostics": self.diagnostics,
+        }
+
+    def finish(self, as_json: bool, *, color: bool = False) -> int:
+        data = self.data()
+        status = data["status"]
         if as_json:
-            print(
-                json.dumps(
-                    {
-                        "version": VERSION,
-                        "status": status,
-                        "checked": checked,
-                        "formatted": formatted,
-                        "skipped": skipped,
-                        "partial": partial,
-                        "missing_components": self.missing_components,
-                        "elapsed_seconds": elapsed,
-                        "files": self.files,
-                        "diagnostics": self.diagnostics,
-                    },
-                    ensure_ascii=True,
-                )
-            )
+            print(json.dumps(data))
         else:
             for file in self.files:
                 if file["status"] in {"skipped", "ignored"}:
@@ -484,9 +494,10 @@ class QuickReport:
                 code = {"incomplete": 33, "issues": 31, "passed": 32}[status]
                 heading = f"\x1b[{code}m{heading}\x1b[0m"
             print(
-                f"{heading} · {checked} checked · {formatted} formatted · {partial} partial · {skipped} skipped · {elapsed:.3f}s"
+                f"{heading} · {data['checked']} checked · {data['formatted']} formatted · "
+                f"{data['partial']} partial · {data['skipped']} skipped · {data['elapsed_seconds']:.3f}s"
             )
-        return 2 if incomplete else int(failed)
+        return {"passed": 0, "issues": 1, "incomplete": 2}[status]
 
 
 def quick_error(args: argparse.Namespace, message: str) -> int:
@@ -1313,7 +1324,14 @@ def check_worker(args: argparse.Namespace) -> int:
     return report.finish(True)
 
 
-def run_checks(args: argparse.Namespace, project: Project, release: dict[str, ImageSpec]) -> int:
+def progress(args: argparse.Namespace, message: str) -> None:
+    if getattr(args, "progress", False):
+        print(f"quality: {message}", file=sys.stderr, flush=True)
+
+
+def run_checks(
+    args: argparse.Namespace, project: Project, release: dict[str, ImageSpec]
+) -> QuickReport:
     paths = project.discover(args.paths)
     checks = selected_checks(args)
     results = QuickReport()
@@ -1372,7 +1390,7 @@ def run_checks(args: argparse.Namespace, project: Project, release: dict[str, Im
                 "reason": previous["reason"] or result["reason"],
             }
     results.files = [combined[name] for name in sorted(combined)]
-    return results.finish(args.json, color=args.color)
+    return results
 
 
 def worker(args: argparse.Namespace) -> int:
@@ -1400,6 +1418,10 @@ def docker_runner(
         for directory in ["home", "cargo", "go", "cache", "target"]:
             (cache / directory).mkdir()
         settings = docker_settings()
+        if hasattr(args, "workers"):
+            args.workers.append(
+                {"image": image, "read_only": not writable, "network": args.network}
+            )
         docker = docker_command(
             "run",
             "--rm",
@@ -1443,7 +1465,33 @@ def docker_runner(
             docker.append("-i")
         elif args.command == "shell" and sys.stdin.isatty():
             docker.append("-it")
-        yield [*docker, image]
+        if not getattr(args, "progress", False):
+            yield [*docker, image]
+            return
+
+        # The worker and host share only this invocation's temporary directory.
+        # Docker may spend considerable time before or after the worker runs.
+        done = threading.Event()
+
+        def watch_worker():
+            for marker, message in (
+                ("started", f"Checking files with {args.command}"),
+                ("finished", "Waiting for Docker cleanup"),
+            ):
+                while not (cache / marker).exists():
+                    if done.wait(0.2) and not (cache / marker).exists():
+                        return
+                progress(args, message)
+
+        progress(args, f"Starting Docker worker ({image[:19]})")
+        watcher = threading.Thread(target=watch_worker)
+        watcher.start()
+        try:
+            yield [*docker, "--env", "QUALITY_PROGRESS=1", image]
+        finally:
+            done.set()
+            watcher.join()
+            progress(args, "Cleaning up temporary workspace")
 
 
 def worker_command(command: str, *args: str) -> list[str]:
@@ -1638,6 +1686,30 @@ def tools_command(paths: list[str]) -> int:
     return 0
 
 
+def execute(
+    args: argparse.Namespace, workspace: Project, release: dict[str, ImageSpec]
+) -> QuickReport:
+    progress(args, "Selecting components")
+    if args.command in {"quick", "format", "format-check"}:
+        report = QuickReport()
+        if args.format_only:
+            patterns = set().union(*(suffixes for suffixes, *_ in QUICK_FORMATTERS), {".rs"})
+            args.paths = [
+                str(path)
+                for path in workspace.discover(args.paths)
+                if workspace.file_suffix(path) in patterns
+            ]
+        jobs, without = route_quick(args, workspace, report, release)
+        run_quick_jobs(args, workspace.root, report, jobs, without)
+        order = {
+            file: index
+            for index, file in enumerate(dict.fromkeys(str(Path(value)) for value in args.paths))
+        }
+        report.files.sort(key=lambda file: order.get(file["file"], len(order)))
+        return report
+    return run_checks(args, workspace, release)
+
+
 def container(args: argparse.Namespace) -> int:
     if args.command == "build-core":
         build_image("core", args.image)
@@ -1657,27 +1729,9 @@ def container(args: argparse.Namespace) -> int:
     if not project.is_dir():
         raise ValueError(f"project directory does not exist: {project}")
 
-    if args.command in {"quick", "format", "format-check"}:
-        report = QuickReport()
-        workspace = Project(project)
-        if args.format_only:
-            patterns = set().union(*(suffixes for suffixes, *_ in QUICK_FORMATTERS), {".rs"})
-            args.paths = [
-                str(path)
-                for path in workspace.discover(args.paths)
-                if workspace.file_suffix(path) in patterns
-            ]
-        jobs, without = route_quick(args, workspace, report, release)
-        run_quick_jobs(args, project, report, jobs, without)
-        order = {
-            file: index
-            for index, file in enumerate(dict.fromkeys(str(Path(value)) for value in args.paths))
-        }
-        report.files.sort(key=lambda file: order.get(file["file"], len(order)))
-        return report.finish(args.json, color=args.color)
-
     if args.command not in {"versions", "run", "shell"}:
-        return run_checks(args, Project(project), release)
+        report = execute(args, Project(project), release)
+        return report.finish(args.json, color=args.color)
 
     profile = COMPONENTS[args.component] if args.component else "core"
     if args.command == "versions":
@@ -1748,7 +1802,13 @@ def main(argv: list[str] | None = None) -> int:
     args.fix = args.command == "format"
     args.format_only = args.command in {"format", "format-check"}
     args.capability = []
+    args.compact = False
+    if args.command == "mcp" and not args.worker:
+        from quality_mcp import serve
+
+        return serve(args.project, args.paths)
     reporting = {
+        "plan",
         "quick",
         "format",
         "format-check",
@@ -1761,7 +1821,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in reporting:
         command_parser = argparse.ArgumentParser(prog=f"quality {args.command}")
         command_parser.add_argument("--json", action="store_true", help="emit a JSON report")
-        if args.command == "check":
+        if not args.worker:
+            command_parser.add_argument(
+                "--progress", action="store_true", help="show phases on stderr"
+            )
+            command_parser.add_argument(
+                "--compact", action="store_true", help="summarize explicit files as JSON"
+            )
+            command_parser.add_argument(
+                "--details", action="store_true", help="include full reports with --compact"
+            )
+            command_parser.add_argument(
+                "--path-alias",
+                action="append",
+                default=[],
+                help="absolute alias for the project root in plan or compact mode",
+            )
+        if args.command == "plan":
+            command_parser.add_argument("--mode", choices=CHECK_MODES)
+        if args.command in {"check", "plan"}:
             command_parser.add_argument(
                 "--capability", action="append", default=[], choices=CHECK_CAPABILITIES
             )
@@ -1787,7 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
         args = command_parser.parse_args(args.paths, namespace=args)
         if not args.worker:
             args.color = sys.stdout.isatty() and not args.json and "NO_COLOR" not in os.environ
-        if args.command == "quick" and not args.paths:
+        if args.command == "quick" and not args.paths and not args.compact:
             return quick_error(args, "provide at least one project-relative file")
     elif args.paths[:1] == ["--"]:
         args.paths = args.paths[1:]
@@ -1801,9 +1879,24 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tools":
             return tools_command(args.paths)
         if args.worker:
-            return worker(args)
+            if os.environ.get("QUALITY_PROGRESS") != "1":
+                return worker(args)
+            Path("/quality-work/started").touch()
+            try:
+                return worker(args)
+            finally:
+                Path("/quality-work/finished").touch()
+        if args.command == "plan" or args.compact:
+            from quality_agent import agent_command
+
+            return agent_command(args)
+        if getattr(args, "path_alias", None) or getattr(args, "details", False):
+            parser.error("--path-alias and --details require plan or --compact")
         return container(args)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        if args.command == "plan" or args.compact:
+            print(json.dumps({"status": "incomplete", "error": str(error)}))
+            return 2
         if args.command in reporting:
             return quick_error(args, str(error))
         print(f"quality: {error}", file=sys.stderr)

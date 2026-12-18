@@ -6,6 +6,6 @@ line-length = 100
 select = ["E9", "F", "B023", "B904"]
 
 [tool.pyright]
-include = ["quality.py"]
+include = ["quality.py", "quality_agent.py", "quality_images.py", "quality_mcp.py"]
 pythonVersion = "3.11"
 typeCheckingMode = "standard"

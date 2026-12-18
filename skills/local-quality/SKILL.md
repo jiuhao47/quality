@@ -1,20 +1,39 @@
 ---
 name: local-quality
-description: Check and format files changed in a local coding task with Quality. Use after editing supported source files or when asked to check their formatting.
+description: Check and format explicit files from a local coding task with Quality CLI or MCP.
 ---
 
 # Local Quality
 
-Follow the project's instructions and native tool configuration. Run its required tests and checks separately.
+Follow the project's instructions and run its required tests separately.
 
-Pass the actual changed files, relative to the project or worktree root. Quote paths with spaces. Run in the environment that has the project and its local Docker daemon.
+Pass only this task's files, relative to the actual project or worktree.
+Use `quality_check` directly. Use `quality_plan` when the worktree, configuration
+or scope is unclear. For authorized edits, `quality_format` formats and checks
+one worktree. Review its diff. Keep reviews read-only.
+
+Without MCP, use the same file scope with the CLI. Add `--fix` only for
+authorized formatting.
 
 ```sh
-quality --project /path/to/project quick --json -- src/app.py "docs/User Guide.md"
+quality --project /path/to/project quick --compact -- src/app.py "docs/User Guide.md"
 ```
 
-For authorized edits, add `--fix` and review the resulting diff. Omit `--fix` for reviews or read-only tasks.
+When an agent sees container paths, map the container root at server startup
+on the host. Use the same alias for a Docker-free CLI preview.
 
-Exit 0 means the requested checks passed, 1 means findings, and 2 means coverage was incomplete. Read the per-file status and `missing_components` array. If a component is missing, report its suggested `quality tools add` command. Install it only if the task authorizes downloads. Run `quality type-check` for Python types, or `quality check --capability rust:analysis -- src/lib.rs` when the task calls for Clippy in the owning Cargo project. Use `lint-all` for the checks applicable to an explicitly selected scope. Use `quality doctor` if Docker or the images are unavailable.
+```sh
+quality --project /host/app mcp --path-alias /client/app
+quality --project /host/app plan --path-alias /client/app -- /client/app/src/app.py
+```
 
-For JavaScript or TypeScript analysis, use `quality check --capability javascript:lint -- FILE...` for ESLint or `quality check --capability typescript:types -- FILE...` for the TypeScript compiler. These checks require the project's corresponding config and installed dependencies. `quick` covers formatting for these files with Prettier.
+Quick covers hygiene and supported formatting plus Ruff for Python. Use
+`type-check` for Python types or `lint-all` for applicable analysis. For one
+check, pass MCP `capabilities` or CLI `check --capability NAME`. Module checks
+can cover more than the selected files. For example, `rust:analysis` runs on
+the owning Cargo project. Use `javascript:lint` or `typescript:types` for
+ESLint or TypeScript. These need the project's configuration and dependencies.
+
+Report findings (1) separately from incomplete coverage (2). Read `report_uri`
+for full diagnostics. Explain skips and blockers. Use `quality doctor` for
+Docker issues. Only install components when authorized.

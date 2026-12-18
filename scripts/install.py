@@ -20,6 +20,8 @@ FILES = (
     "quality",
     "quality.py",
     "quality_images.py",
+    "quality_agent.py",
+    "quality_mcp.py",
     "quality-ts-check.cjs",
     "LICENSE",
     "ORIGIN.md",
