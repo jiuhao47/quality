@@ -92,7 +92,12 @@ class ProjectTests(unittest.TestCase):
             )
 
     def test_check_mount_is_read_only_but_format_mount_is_writable(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(quality, "docker_command", side_effect=lambda *args: ["docker", *args]),
+            patch.object(quality, "docker_cache", return_value=None),
+            patch.object(quality, "docker_settings", return_value=None),
+        ):
             for command, writable in [("check", False), ("format", True)]:
                 args = argparse.Namespace(command=command, network="none", image=None)
                 with quality.docker_runner(

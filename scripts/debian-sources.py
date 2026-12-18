@@ -19,7 +19,7 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from quality_images import LOCAL_IMAGES
+from quality_images import LOCAL_IMAGES, docker_cache, docker_command, release_output
 
 SNAPSHOT = "https://snapshot.debian.org"
 MIRRORS = (
@@ -195,8 +195,7 @@ def collect(args: argparse.Namespace) -> None:
     for profile in LOCAL_IMAGES:
         image = getattr(args, profile.replace("-", "_"))
         rows = subprocess.check_output(
-            [
-                "docker",
+            docker_command(
                 "run",
                 "--pull",
                 "never",
@@ -207,7 +206,7 @@ def collect(args: argparse.Namespace) -> None:
                 "dpkg-query",
                 "-W",
                 f"-f={PACKAGE_FIELDS}",
-            ],
+            ),
             text=True,
         )
         (args.output / f"{profile}-debian-packages.tsv").write_text(
@@ -255,11 +254,17 @@ def collect(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--cache", type=Path)
     for profile, image in LOCAL_IMAGES.items():
         parser.add_argument(f"--{profile}", default=image)
     try:
-        collect(parser.parse_args())
+        args = parser.parse_args()
+        args.output = release_output(args.output)
+        if args.cache is None:
+            args.cache = docker_cache("debian-sources")
+            if args.cache is None:
+                parser.error("--cache is required unless cache_root is configured")
+        collect(args)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

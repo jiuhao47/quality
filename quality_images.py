@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
+from functools import cache
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import TypedDict
 import urllib.request
@@ -86,6 +90,91 @@ class ImageSpec(TypedDict):
     pull: str
 
 
+@dataclass(frozen=True)
+class DockerSettings:
+    socket: str
+    user: str = ""
+    prepare: str = ""
+    data_root: str = ""
+    cache_root: str = ""
+
+
+@cache
+def docker_settings() -> DockerSettings | None:
+    # Only the user's configuration can select a Docker endpoint or run a helper.
+    default = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    override = os.environ.get("QUALITY_DOCKER_CONFIG")
+    path = Path(override or default / "quality/docker.toml")
+    try:
+        with path.open("rb") as stream:
+            settings = DockerSettings(**tomllib.load(stream))
+    except FileNotFoundError:
+        if override:
+            raise ValueError(f"Quality Docker configuration is missing: {path}") from None
+        return None
+    except TypeError as error:
+        raise ValueError(f"invalid Quality Docker configuration {path}: {error}") from error
+
+    for name in ("socket", "prepare", "data_root", "cache_root"):
+        value = getattr(settings, name)
+        if value == "" and name != "socket":
+            continue
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError(f"{path}: {name} must be an absolute path")
+    if not isinstance(settings.user, str):
+        raise ValueError(f"{path}: expected a user string")
+    if settings.prepare:
+        result = subprocess.run(
+            [settings.prepare, settings.socket],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+            raise RuntimeError(f"Docker preparation failed: {detail}")
+    return settings
+
+
+def docker_command(*args: str) -> list[str]:
+    settings = docker_settings()
+    if settings is None:
+        return ["docker", *args]
+    return [
+        "env",
+        "-u",
+        "DOCKER_HOST",
+        "-u",
+        "DOCKER_CONTEXT",
+        "-u",
+        "BUILDX_BUILDER",
+        "docker",
+        "--host",
+        f"unix://{settings.socket}",
+        *args,
+    ]
+
+
+def docker_cache(name: str) -> Path | None:
+    settings = docker_settings()
+    if not settings or not settings.cache_root:
+        return None
+    path = Path(settings.cache_root) / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def release_output(output: Path | None) -> Path:
+    # Run the user helper before creating even an explicitly selected output directory.
+    settings = docker_settings()
+    if output is not None:
+        return output
+    if not settings or not settings.cache_root:
+        raise ValueError("--output is required unless cache_root is configured")
+    return Path(settings.cache_root) / "release-staging" / f"v{VERSION}"
+
+
 def release_manifest(path: Path = RELEASE_FILE) -> dict[str, ImageSpec]:
     if not path.is_file():
         return {}
@@ -109,7 +198,7 @@ def install_profiles(names: Iterable[str]) -> list[str]:
 
 def inspect_image(reference: str) -> str | None:
     result = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Id}}", reference],
+        docker_command("image", "inspect", "--format", "{{.Id}}", reference),
         text=True,
         capture_output=True,
         errors="replace",
@@ -149,8 +238,7 @@ def installed_image(profile: str, release: dict[str, ImageSpec]) -> str | None:
 
 def build_image(profile: str, image: str | None = None) -> None:
     subprocess.run(
-        [
-            "docker",
+        docker_command(
             "build",
             "--provenance=false",
             "--target",
@@ -158,7 +246,7 @@ def build_image(profile: str, image: str | None = None) -> None:
             "--tag",
             image or LOCAL_IMAGES[profile],
             str(TOOL_ROOT),
-        ],
+        ),
         check=True,
     )
 
@@ -172,7 +260,7 @@ def load_archive(spec: ImageSpec, archive: Path) -> None:
     existing_tag = inspect_image(spec["tag"])
     if existing_tag and existing_tag not in identities:
         raise ValueError(f"image tag {spec['tag']} already points elsewhere; rename it and retry")
-    subprocess.run(["docker", "image", "load", "--input", str(archive)], check=True)
+    subprocess.run(docker_command("image", "load", "--input", str(archive)), check=True)
     if inspect_image(spec["tag"]) not in identities:
         raise ValueError(f"loaded image {spec['tag']} does not match the release")
 
@@ -196,11 +284,13 @@ def provision_images(
         if archive_dir is not None:
             load_archive(spec, archive_dir / spec["archive"])
         elif spec.get("pull"):
-            subprocess.run(["docker", "image", "pull", spec["pull"]], check=True)
+            subprocess.run(docker_command("image", "pull", spec["pull"]), check=True)
             if not inspect_image(spec["pull"]):
                 raise ValueError(f"could not verify the pulled image for {profile}")
         else:
-            with tempfile.TemporaryDirectory(prefix="quality-image-") as directory:
+            with tempfile.TemporaryDirectory(
+                prefix="quality-image-", dir=docker_cache("downloads")
+            ) as directory:
                 archive = Path(directory) / spec["archive"]
                 print(f"Downloading {archive.name}", flush=True)
                 with (

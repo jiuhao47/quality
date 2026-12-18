@@ -15,13 +15,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from quality_images import LOCAL_IMAGES, VERSION
+from quality_images import LOCAL_IMAGES, VERSION, docker_command, release_output
 
 
 def push_reference(registry: str, profile: str, image: str) -> str:
     reference = f"{registry}:{profile}-v{VERSION}"
-    subprocess.run(["docker", "image", "tag", image, reference], check=True)
-    output = subprocess.check_output(["docker", "image", "push", reference], text=True)
+    subprocess.run(docker_command("image", "tag", image, reference), check=True)
+    output = subprocess.check_output(docker_command("image", "push", reference), text=True)
     match = re.search(r"digest: (sha256:[0-9a-f]{64})", output)
     if not match:
         raise RuntimeError(f"could not resolve the digest for {reference}")
@@ -35,10 +35,8 @@ def package(output: Path, repository: str, images: dict[str, str], registry: str
     for profile, original in images.items():
         tag = f"quality-{profile}:{VERSION}"
         archive = output / f"quality-{profile}-linux-x86_64.tar.gz"
-        subprocess.run(["docker", "image", "tag", original, tag], check=True)
-        details = json.loads(
-            subprocess.check_output(["docker", "image", "inspect", tag], text=True)
-        )[0]
+        subprocess.run(docker_command("image", "tag", original, tag), check=True)
+        details = json.loads(subprocess.check_output(docker_command("image", "inspect", tag)))[0]
         if details["Architecture"] != "amd64" or details["Os"] != "linux":
             raise ValueError(f"{tag} is not linux/amd64")
         if details["Config"]["Labels"].get("org.opencontainers.image.version") != VERSION:
@@ -46,7 +44,7 @@ def package(output: Path, repository: str, images: dict[str, str], registry: str
         compressor = ["pigz", "-p", "4", "-1"] if shutil.which("pigz") else ["gzip", "-1"]
         with (
             archive.open("wb") as target,
-            subprocess.Popen(["docker", "image", "save", tag], stdout=subprocess.PIPE) as save,
+            subprocess.Popen(docker_command("image", "save", tag), stdout=subprocess.PIPE) as save,
         ):
             subprocess.run(compressor, stdin=save.stdout, stdout=target, check=True)
             if save.wait():
@@ -94,7 +92,7 @@ def package(output: Path, repository: str, images: dict[str, str], registry: str
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--repository", default="jiuhao47/quality")
     for profile, image in LOCAL_IMAGES.items():
         parser.add_argument(f"--{profile}", default=image)
@@ -105,4 +103,8 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     images = {profile: getattr(args, profile.replace("-", "_")) for profile in LOCAL_IMAGES}
-    package(args.output, args.repository, images, args.push_registry)
+    try:
+        args.output = release_output(args.output)
+        package(args.output, args.repository, images, args.push_registry)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

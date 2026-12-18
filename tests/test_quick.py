@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import quality_images
 
 ENTRY = Path(__file__).resolve().parents[1] / "quality"
 
@@ -21,16 +24,57 @@ class QuickCliTests(unittest.TestCase):
         self.assertEqual(report["checked"], 0)
 
     def test_docker_error_has_a_structured_incomplete_report(self):
-        result = subprocess.run(
-            [ENTRY, "quick", "--json", "--", "quality.py"],
-            env=os.environ | {"DOCKER_HOST": "unix:///tmp/quality-test-nonexistent.sock"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as config:
+            env = os.environ | {
+                "XDG_CONFIG_HOME": config,
+                "DOCKER_HOST": "unix:///tmp/quality-test-nonexistent.sock",
+            }
+            env.pop("QUALITY_DOCKER_CONFIG", None)
+            env.pop("DOCKER_CONTEXT", None)
+            result = subprocess.run(
+                [ENTRY, "quick", "--json", "--", "quality.py"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         report = json.loads(result.stdout)
         self.assertEqual(result.returncode, 2)
         self.assertIn("doctor", report["diagnostics"][0]["output"])
+
+    def test_preparation_failure_blocks_cache_and_returns_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = root / "prepare"
+            helper.write_text('#!/bin/sh\necho unavailable "$1" >&2\nexit 1\n')
+            helper.chmod(0o700)
+            config = root / "docker.toml"
+            config.write_text(
+                f'socket = "{root}/docker.sock"\n'
+                f'prepare = "{helper}"\n'
+                f'cache_root = "{root}/cache"\n'
+            )
+            result = subprocess.run(
+                [ENTRY, "quick", "--json", "--", "quality.py"],
+                env=os.environ | {"QUALITY_DOCKER_CONFIG": str(config)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            report = json.loads(result.stdout)
+            self.assertIn(f"unavailable {root}/docker.sock", report["diagnostics"][0]["output"])
+            self.assertFalse((root / "cache").exists())
+
+    def test_docker_endpoint_is_optional(self):
+        with patch.object(quality_images, "docker_settings", return_value=None):
+            self.assertEqual(quality_images.docker_command("info"), ["docker", "info"])
+            self.assertIsNone(quality_images.docker_cache("work"))
+
+        settings = quality_images.DockerSettings(socket="/run/example.sock")
+        with patch.object(quality_images, "docker_settings", return_value=settings):
+            command = quality_images.docker_command("info")
+            self.assertEqual(command[-4:], ["docker", "--host", "unix:///run/example.sock", "info"])
+            self.assertIsNone(quality_images.docker_cache("work"))
 
 
 @unittest.skipUnless(os.environ.get("QUALITY_DOCKER_TESTS") == "1", "set QUALITY_DOCKER_TESTS=1")

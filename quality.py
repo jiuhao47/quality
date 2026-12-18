@@ -35,6 +35,9 @@ from quality_images import (
     VERSION,
     ImageSpec,
     build_image,
+    docker_cache,
+    docker_command,
+    docker_settings,
     inspect_image,
     install_profiles,
     installed_image,
@@ -824,8 +827,13 @@ def doctor(args: argparse.Namespace) -> int:
     if shutil.which("docker") is None:
         print("Docker CLI unavailable. Install Docker Engine and start the daemon.")
         return 1
+    settings = docker_settings()
+    if settings:
+        print(f"Quality Docker · {settings.socket}")
+        if settings.cache_root:
+            print(f"Cache · {settings.cache_root}")
     daemon = subprocess.run(
-        ["docker", "info", "--format", "{{.ServerVersion}}"],
+        docker_command("info", "--format", "{{.ServerVersion}}\n{{.DockerRootDir}}"),
         text=True,
         capture_output=True,
         errors="replace",
@@ -835,7 +843,11 @@ def doctor(args: argparse.Namespace) -> int:
             f"Docker unavailable. Start Docker or select an accessible local Docker context.\n{command_error(daemon)}"
         )
         return 1
-    print(f"Docker {daemon.stdout.strip()} · reachable")
+    version, _, root = daemon.stdout.strip().partition("\n")
+    print(f"Docker {version} · reachable · data root {root}")
+    if settings and settings.data_root and Path(root) != Path(settings.data_root):
+        print(f"Expected Quality Docker data root {settings.data_root}")
+        return 1
     release = release_manifest()
     healthy = True
     for profile in ("core",) if args.image else CAPABILITIES:
@@ -845,14 +857,13 @@ def doctor(args: argparse.Namespace) -> int:
             healthy = healthy and profile != "core"
             continue
         version = subprocess.check_output(
-            [
-                "docker",
+            docker_command(
                 "image",
                 "inspect",
                 "--format",
                 '{{index .Config.Labels "org.opencontainers.image.version"}}',
                 image,
-            ],
+            ),
             text=True,
         ).strip()
         if (profile == "core" or release) and version != VERSION:
@@ -1384,12 +1395,12 @@ def docker_runner(
     writable: bool,
     interactive: bool = False,
 ):
-    with tempfile.TemporaryDirectory(prefix="quality-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="quality-", dir=docker_cache("work")) as temporary:
         cache = Path(temporary)
         for directory in ["home", "cargo", "go", "cache", "target"]:
             (cache / directory).mkdir()
-        docker = [
-            "docker",
+        settings = docker_settings()
+        docker = docker_command(
             "run",
             "--rm",
             "--pull",
@@ -1398,7 +1409,7 @@ def docker_runner(
             "--network",
             args.network,
             "--user",
-            f"{os.getuid()}:{os.getgid()}",
+            settings.user if settings and settings.user else f"{os.getuid()}:{os.getgid()}",
             "--tmpfs",
             "/tmp:rw,mode=1777",
             "--mount",
@@ -1425,7 +1436,7 @@ def docker_runner(
             "PYTHONDONTWRITEBYTECODE=1",
             "--workdir",
             "/workspace",
-        ]
+        )
         if not RELEASE_FILE.is_file() or args.image:
             docker += ["--mount", docker_mount(TOOL_ROOT, "/opt/quality", readonly=True)]
         if interactive:

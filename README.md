@@ -170,6 +170,33 @@ quality --component go:analysis shell
 quality --image my-quality-image:local shell
 ```
 
+## Select a local Docker engine
+
+By default, Quality uses the Docker CLI's current context and runs containers
+with your UID and GID. To use a separate local engine, set `socket` in
+`~/.config/quality/docker.toml` (under `$XDG_CONFIG_HOME` when set).
+`QUALITY_DOCKER_CONFIG` selects another trusted user configuration file.
+
+```toml
+socket = "/path/to/docker.sock"
+```
+
+The CLI, installer, builds and release scripts use this socket even when
+the shell selects a different Docker context. Run `quality doctor` to check
+the connection and Docker data directory. All other settings are optional.
+Use absolute paths.
+
+- `user` sets the container user. For a rootless engine that maps container
+  root to your account, set `user = "0:0"` so tools can write caches and
+  format files.
+- `prepare` names a trusted local executable. Quality runs it with the socket
+  path as its only argument before using Docker or its cache. A nonzero exit
+  stops the command. Keep host setup here and out of project `quality.toml`.
+- `data_root` sets the expected Docker data directory for `quality doctor`.
+- `cache_root` holds temporary work and downloads. It also supplies defaults
+  for release staging (`release-staging/vVERSION`) and source caching
+  (`debian-sources`). Explicit script arguments take precedence.
+
 ## Build and package
 
 ```sh

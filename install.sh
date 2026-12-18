@@ -15,8 +15,8 @@ if ! command -v python3 >/dev/null || ! python3 -c 'import sys; sys.exit(sys.ver
 	printf '%s\n' 'Install Python 3.11 or newer, then rerun the installer.' >&2
 	exit 1
 fi
-if ! command -v docker >/dev/null || ! docker info --format '{{.ServerVersion}}' >/dev/null; then
-	printf '%s\n' 'Start a local Docker Engine you can access, then rerun the installer.' >&2
+if ! command -v docker >/dev/null; then
+	printf '%s\n' 'Install Docker Engine, then rerun the installer.' >&2
 	exit 1
 fi
 
