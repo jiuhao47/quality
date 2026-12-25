@@ -100,7 +100,7 @@ class McpTests(unittest.TestCase):
 
     def test_capabilities_are_readable_without_docker(self):
         meta = {"_meta": META}
-        _, listing, resource, malformed, missing = self.exchange(
+        _, listing, resource, malformed, missing, catalog = self.exchange(
             rpc("server/discover", meta)
             + rpc("resources/list", meta, 2)
             + rpc("resources/read", {**meta, "uri": "quality://capabilities"}, 3)
@@ -110,9 +110,14 @@ class McpTests(unittest.TestCase):
                 4,
             )
             + rpc("resources/read", {**meta, "uri": "quality://reports/expired"}, 5)
+            + rpc("resources/read", {**meta, "uri": "quality://checks"}, 6)
         )
         self.assertEqual(listing["result"]["resources"][0]["uri"], "quality://capabilities")
-        self.assertIn("python:types", json.loads(resource["result"]["contents"][0]["text"]))
+        capabilities = json.loads(resource["result"]["contents"][0]["text"])
+        self.assertIn("python:types", capabilities)
+        checks = json.loads(catalog["result"]["contents"][0]["text"])
+        self.assertTrue(set(capabilities).issubset(checks))
+        self.assertIn("pyright", json.dumps(checks["python:types"]).lower())
         self.assertEqual(malformed["error"]["code"], -32602)
         self.assertEqual(missing["error"]["code"], -32602)
 
@@ -151,35 +156,34 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.file.read_text(), "x:int=1\n")
 
     def test_missing_environment_and_unknown_resource(self):
-        args = {"name": "quality_check", "arguments": {"files": ["a b.py"]}}
-        _, missing, blocked = self.exchange(
+        args = {
+            "name": "quality_check",
+            "arguments": {"files": ["a b.py"]},
+            "_meta": {"progressToken": 1},
+        }
+        _, missing, *phases, blocked = self.exchange(
             rpc("initialize", INIT)
             + rpc("resources/read", {"uri": "file:///etc/passwd"}, 2)
             + rpc("tools/call", args, 3)
         )
         self.assertEqual(missing["error"]["code"], -32002)
+        self.assertIn("Preparing Docker engine", phases[-1]["params"]["message"])
         report = blocked["result"]["structuredContent"]
         self.assertEqual(report["status"], "incomplete")
         self.assertIn("missing.toml", report["blocked"][0]["message"])
 
-    def test_cancellation_releases_next_request_without_a_late_response(self):
-        # Simulate a slow Docker worker after the CLI has allocated its workspace.
+    def fake_server(self, docker_script, settings=""):
         docker = self.root / "docker"
-        docker.write_text(
-            "#!/bin/sh\n"
-            'if [ "$3" = image ]; then echo sha256:test; exit; fi\n'
-            'for work in "$(dirname "$0")"/work/quality-*; do touch "$work/started"; done\n'
-            "exec sleep 15\n"
-        )
+        docker.write_text("#!/bin/sh\n" + docker_script)
         docker.chmod(0o700)
         config = self.root / "docker.toml"
-        config.write_text(f'socket = "/unused"\ncache_root = "{self.root}"\n')
+        config.write_text(f'socket = "/unused"\ncache_root = "{self.root}"\n' + settings)
         call = {
             "name": "quality_check",
             "arguments": {"files": ["a b.py"]},
             "_meta": {**META, "progressToken": "checking"},
         }
-        with subprocess.Popen(
+        process = subprocess.Popen(
             self.cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -189,24 +193,78 @@ class McpTests(unittest.TestCase):
                 "QUALITY_DOCKER_CONFIG": str(config),
                 "PATH": f"{self.root}:{os.environ['PATH']}",
             },
-        ) as process:
-            assert process.stdin and process.stdout
-            process.stdin.write(rpc("tools/call", call))
-            process.stdin.flush()
-            while True:
-                event = json.loads(process.stdout.readline())
-                self.assertEqual(event.get("method"), "notifications/progress", event)
-                if event["params"]["message"].startswith("Checking files"):
-                    break
-            output, _ = process.communicate(
-                rpc("notifications/cancelled", {"requestId": 1}, key=None)
-                + rpc("ping", {"_meta": META}, 2)
-                + rpc("tools/call", {**call, "name": "quality_plan", "_meta": META}, 3),
-                timeout=5,
-            )
+        )
+        return self.enterContext(process), call
+
+    def test_image_fetch_failure_reports_the_blocking_stage(self):
+        digest = "sha256:" + "1" * 64
+        spec = {
+            "id": digest,
+            "tag": "test",
+            "config_id": digest,
+            "pull": "example.invalid/tools@" + digest,
+            "platform": "linux/amd64",
+            "image_version": "1",
+        }
+        manifest = self.root / "images.json"
+        manifest.write_text(json.dumps({"version": VERSION, "core": spec}))
+        process, call = self.fake_server(
+            'if [ "$4" = inspect ]; then echo "No such image" >&2; exit 1; fi\n'
+            'if [ "$4" = pull ]; then sleep 0.2; exit 2; fi\nexit 1\n',
+            f'auto_install = true\nmanifest = "{manifest}"\n',
+        )
+        output, _ = process.communicate(rpc("tools/call", call), timeout=5)
+        *phases, result = map(json.loads, output.splitlines())
+        self.assertTrue(result["result"]["isError"])
+        self.assertEqual(phases[-1]["params"]["message"], "Fetching core image")
+
+    def slow_worker(self):
+        # Simulate a slow Docker worker after the CLI has allocated its workspace.
+        process, call = self.fake_server(
+            'if [ "$3" = image ]; then echo sha256:test; exit; fi\n'
+            'for work in "$(dirname "$0")"/work/quality-*; do touch "$work/started"; done\n'
+            "exec sleep 15\n"
+        )
+        assert process.stdin and process.stdout
+        process.stdin.write(rpc("tools/call", call))
+        process.stdin.flush()
+        while True:
+            event = json.loads(process.stdout.readline())
+            self.assertEqual(event.get("method"), "notifications/progress", event)
+            if event["params"]["message"].startswith("Checking files"):
+                return process, call
+
+    def test_preview_while_checking_and_cancellation_without_late_responses(self):
+        process, call = self.slow_worker()
+        assert process.stdin and process.stdout
+        process.stdin.write(
+            rpc("tools/call", {**call, "_meta": {**META, "progressToken": "waiting"}}, 2)
+            + rpc("tools/call", {**call, "name": "quality_plan", "_meta": META}, 3)
+        )
+        process.stdin.flush()
+        queued = json.loads(process.stdout.readline())["params"]
+        self.assertEqual(queued["progressToken"], "waiting")
+        self.assertIn("Queued", queued["message"])
+        preview = json.loads(process.stdout.readline())
+        self.assertEqual(preview["id"], 3)
+        self.assertEqual(preview["result"]["structuredContent"]["status"], "planned")
+        output, _ = process.communicate(
+            rpc("notifications/cancelled", {"requestId": 2}, key=None)
+            + rpc("notifications/cancelled", {"requestId": 1}, key=None)
+            + rpc("ping", {"_meta": META}, 4)
+            + rpc("tools/call", {**call, "name": "quality_plan", "_meta": META}, 5),
+            timeout=5,
+        )
         replies = [json.loads(line) for line in output.splitlines()]
-        self.assertEqual([reply["id"] for reply in replies], [2, 3])
-        self.assertEqual(replies[1]["result"]["structuredContent"]["status"], "planned")
+        self.assertEqual([reply["id"] for reply in replies], [4, 5])
+        self.assertEqual(list((self.root / "work").iterdir()), [])
+
+    def test_full_disconnect_stops_inflight_work_and_removes_workspace(self):
+        process, _ = self.slow_worker()
+        assert process.stdin and process.stdout
+        process.stdout.close()
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=5), 0)
         self.assertEqual(list((self.root / "work").iterdir()), [])
 
     @unittest.skipUnless(
