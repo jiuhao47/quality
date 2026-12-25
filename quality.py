@@ -225,8 +225,6 @@ def is_text(path: Path, suffix: str) -> bool:
 
 def hygiene_diagnostics(path: Path, raw: bytes) -> list[str]:
     failures = []
-    if b"\0" in raw:
-        return failures
     try:
         source = raw.decode("utf-8")
         if "\r" in source:
@@ -431,6 +429,7 @@ class MissingComponent(TypedDict):
 class QuickReport:
     def __init__(self) -> None:
         self.start = time.monotonic()
+        self.reports: list[dict] = []
         self.files: list[FileResult] = []
         self.diagnostics: list[Diagnostic] = []
         self.missing_components: list[MissingComponent] = []
@@ -1098,15 +1097,14 @@ def typescript_check(project: Project, report: QuickReport, paths: list[Path]) -
                 "\n".join(payload["diagnostics"])
                 or f"TypeScript exited with status {payload['status']}",
             )
-        else:
-            for file in payload["unchecked"]:
-                rel = Path(file).relative_to(project.root)
-                report.notice(
-                    "tsc",
-                    [str(rel)],
-                    "incomplete",
-                    f"{rel} is outside the TypeScript project selected by {config}",
-                )
+        for file in payload["unchecked"]:
+            rel = Path(file).relative_to(project.root)
+            report.notice(
+                "tsc",
+                [str(rel)],
+                "incomplete",
+                f"{rel} is outside the TypeScript project selected by {config}",
+            )
 
 
 def select_check_files(
@@ -1230,7 +1228,11 @@ def check_in_worker(project: Project, report: QuickReport, job: CheckJob) -> Non
     paths = [Path(file) for file in job["files"]]
     if kind == "hygiene":
         for path in paths:
-            for diagnostic in hygiene_diagnostics(path, (project.root / path).read_bytes()):
+            raw = (project.root / path).read_bytes()
+            if b"\0" in raw:
+                report.notice("hygiene", [str(path)], "incomplete", f"{path}: binary file")
+                continue
+            for diagnostic in hygiene_diagnostics(path, raw):
                 report.notice("hygiene", [str(path)], "issues", diagnostic)
     elif kind == "javascript:lint":
         eslint_check(project, report, paths)
@@ -1332,22 +1334,23 @@ def progress(args: argparse.Namespace, message: str) -> None:
 def run_checks(
     args: argparse.Namespace, project: Project, release: dict[str, ImageSpec]
 ) -> QuickReport:
-    paths = project.discover(args.paths)
-    checks = selected_checks(args)
+    checks = getattr(args, "checks", None)
+    if checks is None:
+        paths = project.discover(args.paths)
+        checks = {
+            kind: [
+                str(p)
+                for p in select_check_files(
+                    project, paths, kind, automatic=args.command == "lint-all"
+                )
+            ]
+            for kind in selected_checks(args)
+        }
     results = QuickReport()
     groups: dict[str, list[CheckJob]] = {}
     refs: dict[str, str | None] = {}
     override = requested_image(args.image) if args.image else None
-    for kind in checks:
-        files = [
-            str(path)
-            for path in select_check_files(
-                project,
-                paths,
-                kind,
-                automatic=args.command == "lint-all",
-            )
-        ]
+    for kind, files in checks.items():
         if not files:
             continue
         profile = check_profile(kind)
@@ -1692,7 +1695,7 @@ def execute(
     progress(args, "Selecting components")
     if args.command in {"quick", "format", "format-check"}:
         report = QuickReport()
-        if args.format_only:
+        if args.format_only and not hasattr(args, "checks"):
             patterns = set().union(*(suffixes for suffixes, *_ in QUICK_FORMATTERS), {".rs"})
             args.paths = [
                 str(path)
@@ -1892,6 +1895,17 @@ def main(argv: list[str] | None = None) -> int:
             return agent_command(args)
         if getattr(args, "path_alias", None) or getattr(args, "details", False):
             parser.error("--path-alias and --details require plan or --compact")
+        if (
+            args.command in reporting
+            and args.paths
+            and (
+                args.command == "quick"
+                or not any((Path(args.project) / name).is_dir() for name in args.paths)
+            )
+        ):
+            from quality_agent import agent_command
+
+            return agent_command(args)
         return container(args)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         if args.command == "plan" or args.compact:
@@ -1904,4 +1918,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The CLI and its lazily imported planner share one set of check definitions.
+    sys.modules["quality"] = sys.modules[__name__]
     raise SystemExit(main())

@@ -128,7 +128,7 @@ class SummaryTests(unittest.TestCase):
         report.files[0]["status"] = "formatted"
         self.assertEqual(summarize(report.data())["formatted"], ["a.py"])
 
-    def test_missing_import_is_distinct_from_source_findings(self):
+    def test_missing_import_retains_source_status_and_environment_hint(self):
         report = QuickReport()
         report.notice(
             "pyright",
@@ -138,9 +138,10 @@ class SummaryTests(unittest.TestCase):
         )
         report.notice("ruff", ["a.py"], "issues", "F401 Unused import\n --> a.py:3:1")
         result = summarize(report.data())
-        self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(result["blocked"][0]["rule"], "reportMissingImports")
-        issue = result["issues"][0]
+        self.assertEqual(result["status"], "issues")
+        missing, issue = result["issues"]
+        self.assertEqual(missing["rule"], "reportMissingImports")
+        self.assertIn("environment", missing["reason"])
         self.assertEqual(
             (issue["file"], issue["line"], issue["column"], issue["rule"]), ("a.py", 3, 1, "F401")
         )

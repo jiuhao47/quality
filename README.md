@@ -5,8 +5,38 @@ and checks you use, then run them locally with versioned Docker components.
 
 Requires Linux x86-64, Python 3.11+, and a local Docker Engine.
 
+## Get started
+
+For MCP, use a source checkout. The public v0.0.2 tag includes MCP and
+has no binary release. These commands pin that version. If you already
+have a checkout, start with the build step in your checkout instead.
+
 ```sh
-curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.0.2/install.sh &&
+git clone --branch v0.0.2 --depth 1 https://github.com/jiuhao47/quality.git
+cd quality
+./quality build core
+./quality --project "$PWD" quick -- quality.py
+export PATH="$PWD:$PATH"
+```
+
+Configure your MCP client with the absolute path to this checkout's
+`quality` executable. For an interactive smoke test, run
+`./quality --project "$PWD" mcp` and send one JSON object per line on stdin.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"quality_plan","arguments":{"files":["quality.py"]}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"quality_check","arguments":{"files":["quality.py"]}}}
+```
+
+The preview should return `planned` and the check should return `passed`.
+The remainder of this guide describes the current checkout. For the
+older CLI without MCP, use the [v0.0.1 release](https://github.com/jiuhao47/quality/releases/tag/v0.0.1)
+and its [versioned documentation](https://github.com/jiuhao47/quality/tree/v0.0.1).
+
+```sh
+curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.0.1/install.sh &&
   sh install.sh --agents codex,claude-code,opencode
 ```
 
@@ -63,8 +93,8 @@ mode. The resource `quality://capabilities` lists accepted names.
 Clients can request progress notifications with a progress token. Successful
 checks normally return just `{"status":"passed","checked":2}`. Findings
 return `issues`. Skipped files, missing components and environment blockers
-make coverage `incomplete` and set `isError`. A missing import may need
-investigation in the project's own environment. The summary shows up to ten
+make coverage `incomplete` and set `isError`. An unresolved import diagnosed by Pyright remains a finding
+with a hint to check the project environment. The summary shows up to ten
 diagnostics of each kind per worktree. Read the returned `report_uri` via
 `resources/read` for full details. The process retains the eight most recent
 such reports in memory. Clients without resource support can pass

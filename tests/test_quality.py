@@ -2,7 +2,6 @@
 
 import argparse
 import contextlib
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -11,10 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SPEC = importlib.util.spec_from_file_location("quality", Path(__file__).parents[1] / "quality.py")
-assert SPEC is not None and SPEC.loader is not None
-quality = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(quality)
+import quality
 
 
 class ProjectTests(unittest.TestCase):

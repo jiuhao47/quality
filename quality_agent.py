@@ -42,7 +42,7 @@ def file_checks(project: core.Project, path: Path, options: argparse.Namespace) 
                     checks["ruff:check"] = str(path)
         if suffix == ".rs":
             checks["rustfmt:format"] = str(path)
-        if options.fix and not any(name.endswith(":format") for name in checks):
+        if options.fix and options.compact and not any(name.endswith(":format") for name in checks):
             raise ValueError("no formatter for this file type")
         return checks
     result = {}
@@ -118,7 +118,7 @@ def plan(args: argparse.Namespace) -> dict:
             if not project.active(file):
                 raise ValueError("excluded by worktree file selection")
             with (directory / file).open("rb") as source:
-                if b"\0" in source.read(8192):
+                if any(b"\0" in chunk for chunk in iter(lambda: source.read(65536), b"")):
                     raise ValueError("binary file")
             checks = file_checks(project, file, args)
             if not checks:
@@ -225,23 +225,18 @@ def summarize(data: dict) -> dict:
         entry for entry in data["files"] if entry["status"] in {"ignored", "skipped", "partial"}
     ]
     if skipped:
-        result.update(status="incomplete", skipped=skipped)
+        result["skipped"] = skipped
     if data["missing_components"]:
         result["missing_components"] = data["missing_components"]
-    if not data["checked"] and not skipped and not data["diagnostics"]:
-        result.update(status="incomplete", error="no files were checked")
     issues, blocked = [], []
     for item in data["diagnostics"]:
         for finding in findings(item):
             if item["status"] == "incomplete":
                 blocked.append(finding)
-            elif finding.get("rule") in {"reportMissingImports", "reportMissingModuleSource"}:
+                continue
+            if finding.get("rule") in {"reportMissingImports", "reportMissingModuleSource"}:
                 finding["reason"] = "import unresolved in the Quality environment"
-                blocked.append(finding)
-            else:
-                issues.append(finding)
-    if blocked:
-        result["status"] = "incomplete"
+            issues.append(finding)
     for key, entries in (("issues", issues), ("blocked", blocked)):
         if entries:
             result[key] = entries[:10]
@@ -250,59 +245,85 @@ def summarize(data: dict) -> dict:
     return result
 
 
-def run_groups(args: argparse.Namespace, selection: dict) -> dict:
+def run_groups(args: argparse.Namespace, selection: dict) -> core.QuickReport:
+    combined = core.QuickReport()
+    for entry in selection.get("skipped", []):
+        combined.files.append(
+            {"file": entry["file"], "status": "skipped", "reason": entry["reason"]}
+        )
+    for kind in selection.get("unused_capabilities", []):
+        combined.notice("quality", [], "incomplete", f"No applicable files for {kind}")
     groups = selection["projects"]
-    if args.fix and (len(groups) != 1 or selection["status"] == "incomplete"):
-        return {
-            **selection,
-            "status": "incomplete",
-            "error": "format requires a complete selection in one worktree (no files written)",
-        }
-    reports = []
-    summaries = []
+    blocked_write = args.fix and (len(groups) != 1 or selection["status"] == "incomplete")
+    if blocked_write:
+        combined.notice(
+            "quality",
+            [],
+            "incomplete",
+            "format requires a complete selection in one worktree (no files written)",
+        )
+        if args.compact or len(groups) != 1:
+            return combined
     for group in groups:
         project = open_project(Path(group["project"]))
         scoped = argparse.Namespace(**vars(args))
         scoped.project, scoped.paths = str(project.root), group["files"]
         scoped.workers = []
+        scoped.checks = group["checks"]
+        scoped.fix = args.fix and not blocked_write
         try:
-            report = core.execute(scoped, project, core.available_release()).data()
+            core.progress(scoped, "Preparing Docker engine")
+            report = core.execute(scoped, project, core.available_release())
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
-            failure = core.QuickReport()
-            failure.notice("quality", scoped.paths, "incomplete", str(error))
-            report = failure.data()
-        report["workers"] = scoped.workers
-        reports.append(report)
+            report = core.QuickReport()
+            report.notice("quality", scoped.paths, "incomplete", str(error))
+            report.files.extend(
+                {"file": name, "status": "skipped", "reason": "execution failed"}
+                for name in scoped.paths
+            )
+        prefix = project.root.relative_to(Path(args.project).resolve())
+        combined.reports.append(
+            {**report.data(), "project": str(project.root), "workers": scoped.workers}
+        )
+        combined.files.extend({**item, "file": str(prefix / item["file"])} for item in report.files)
+        for item in report.diagnostics:
+            combined.notice(
+                item["tool"],
+                [str(prefix / name) for name in item["files"]],
+                item["status"],
+                item["output"],
+            )
+        for missing in report.missing_components:
+            core.add_missing(
+                combined, missing["component"], [str(prefix / name) for name in missing["files"]]
+            )
+    return combined
+
+
+def compact_result(args: argparse.Namespace, selection: dict, combined: core.QuickReport) -> dict:
+    groups = selection["projects"]
+    summaries = []
+    for group, report in zip(groups, combined.reports):
         summary = summarize(report)
         if "module_checks" in group:
             summary["module_checks"] = group["module_checks"]
-        if len(groups) > 1 or project.root != Path(args.project).resolve():
-            summary["project"] = str(project.root)
+        if len(groups) > 1 or Path(group["project"]) != Path(args.project).resolve():
+            summary["project"] = group["project"]
         summaries.append(summary)
     if len(summaries) == 1:
         result = summaries[0]
     else:
-        states = {s["status"] for s in summaries}
-        status = (
-            "incomplete"
-            if not states or "incomplete" in states
-            else "issues"
-            if "issues" in states
-            else "passed"
-        )
-        result = {
-            "status": status,
-            "checked": sum(s["checked"] for s in summaries),
-            "projects": summaries,
-        }
+        result = {"checked": sum(s["checked"] for s in summaries), "projects": summaries}
+    result["status"] = combined.data()["status"]
+    if not combined.reports and args.fix:
+        result["error"] = combined.diagnostics[-1]["output"]
     if selection["status"] == "incomplete":
-        result["status"] = "incomplete"
         if "skipped" in selection:
             result.setdefault("skipped", []).extend(selection["skipped"])
         if "unused_capabilities" in selection:
             result["unused_capabilities"] = selection["unused_capabilities"]
     if args.details:
-        result["details"] = {"plan": selection, "reports": reports}
+        result["details"] = {"plan": selection, "reports": combined.reports}
     return result
 
 
@@ -315,8 +336,16 @@ def agent_command(args: argparse.Namespace) -> int:
             raise ValueError("capabilities require check mode")
     core.progress(args, "Planning file scope")
     selection = plan(args)
-    result = selection if preview else run_groups(args, selection)
-    core.progress(args, "Finished")
+    if preview:
+        result = selection
+        core.progress(args, "Finished")
+    else:
+        combined = run_groups(args, selection)
+        if combined.data()["status"] != "incomplete":
+            core.progress(args, "Finished")
+        if not args.compact:
+            return combined.finish(args.json, color=args.color)
+        result = compact_result(args, selection, combined)
     print(
         json.dumps(result, separators=(",", ":"))
         if args.json or args.compact
