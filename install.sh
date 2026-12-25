@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 
-version=0.0.2
+version=0.1.0-rc.1
 base="https://github.com/jiuhao47/quality/releases/download/v$version"
 if [ "${1:-}" = --help ]; then
-	printf '%s\n' 'Usage: sh install.sh [--with-full] [--tools markdown,rust] [--agents codex,claude-code,opencode]'
+	printf '%s\n' 'Usage: sh install.sh [--bundle FILE] [--with-full] [--tools markdown,rust] [--agents codex,claude-code,opencode]'
 	exit 0
 fi
 if [ "$(uname -s):$(uname -m)" != Linux:x86_64 ]; then

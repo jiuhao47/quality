@@ -19,7 +19,15 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from quality_images import LOCAL_IMAGES, docker_cache, docker_command, release_output
+from quality_images import (
+    LOCAL_IMAGES,
+    VERSION,
+    docker_cache,
+    docker_command,
+    read_manifest,
+    release_output,
+    select_image,
+)
 
 SNAPSHOT = "https://snapshot.debian.org"
 MIRRORS = (
@@ -179,21 +187,82 @@ def save_sources(dirs: list[Path], output: Path, cache: Path) -> None:
         write_archive(output, number, group, cache)
 
 
+def normalized(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    # Source cache timestamps, ownership and umasks vary between build machines.
+    member.uid = member.gid = member.mtime = 0
+    member.uname = member.gname = ""
+    member.mode = 0o644
+    return member
+
+
 def write_archive(output: Path, number: int, group: list[Path], cache: Path) -> None:
     target = output / f"debian-sources-{number:02d}.tar"
-    with tarfile.open(target, "w") as bundle:
+    with tarfile.open(target, "x") as bundle:
         for directory in group:
             for file in sorted(directory.iterdir()):
                 if file.name != ".complete":
-                    bundle.add(file, arcname=file.relative_to(cache))
+                    bundle.add(file, arcname=file.relative_to(cache), filter=normalized)
     print(f"{target.name}\t{target.stat().st_size:,} bytes", flush=True)
 
 
+def source_images(args: argparse.Namespace) -> tuple[str, str, dict[str, str]]:
+    manifest = args.manifest or args.output / "release-images.json"
+    overrides = {p: ref for p in LOCAL_IMAGES if (ref := getattr(args, p.replace("-", "_")))}
+    if not args.manifest and not manifest.is_file():
+        return VERSION, "", LOCAL_IMAGES | overrides
+    if overrides:
+        raise ValueError("cannot override images when collecting from a release manifest")
+    version, entries = read_manifest(manifest)
+    offline = manifest.name == "offline-images.json"
+    base = ""
+    pinned = {}
+    for profile, spec in entries.items():
+        source = spec.get("sources")
+        if source and not offline:
+            if not source.endswith(f"/v{version}/source-index.json"):
+                # This component already has corresponding sources in an older release.
+                continue
+            base = source.rsplit("/", 1)[0] + "/"
+        selected = select_image(profile, {profile: spec}, prefer_local=False)
+        if not selected:
+            raise ValueError(f"missing locked {profile} image {spec['id']} for source collection")
+        pinned[profile] = selected.image
+    return version, base, pinned
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def index_sources(output: Path, version: str, base: str, images: dict[str, str]) -> None:
+    names = [f"{profile}-debian-packages.tsv" for profile in images]
+    names.extend(path.name for path in sorted(output.glob("debian-sources-*.tar")))
+    names.extend(name for name in UPSTREAM_SOURCES if (output / name).is_file())
+    files = {name: {"url": base + name, "sha256": sha256(output / name)} for name in names}
+    index = output / "source-index.json"
+    index.write_text(
+        json.dumps({"version": version, "images": images, "files": files}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    with (output / "SHA256SUMS").open("a", encoding="utf-8") as sums:
+        for name, item in files.items():
+            sums.write(f"{item['sha256']}  {name}\n")
+        sums.write(f"{sha256(index)}  {index.name}\n")
+
+
 def collect(args: argparse.Namespace) -> None:
+    release_version, base, images = source_images(args)
+    if not images:
+        print("All images reuse published sources.")
+        return
     args.output.mkdir(parents=True, exist_ok=True)
+    if (args.output / "source-index.json").exists() or any(
+        args.output.glob("debian-sources-*.tar")
+    ):
+        raise ValueError(f"source assets already exist: {args.output}")
     packages = set()
-    for profile in LOCAL_IMAGES:
-        image = getattr(args, profile.replace("-", "_"))
+    for profile, image in images.items():
         rows = subprocess.check_output(
             docker_command(
                 "run",
@@ -249,15 +318,22 @@ def collect(args: argparse.Namespace) -> None:
         raise RuntimeError("Unavailable Debian sources:\n" + "\n".join(sorted(failures)))
     save_sources(sorted(dirs), args.output, args.cache)
     for name, url in UPSTREAM_SOURCES.items():
-        fetch(url, args.output / name)
+        if (name.startswith("hadolint-") and "dockerfile-lint" in images) or (
+            name.startswith("checkstyle-") and "java-lint" in images
+        ):
+            fetch(url, args.output / name)
+    index_sources(args.output, release_version, base, images)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cache", type=Path)
-    for profile, image in LOCAL_IMAGES.items():
-        parser.add_argument(f"--{profile}", default=image)
+    parser.add_argument(
+        "--manifest", type=Path, help="collect only locked release or offline images"
+    )
+    for profile in LOCAL_IMAGES:
+        parser.add_argument(f"--{profile}", metavar="IMAGE")
     try:
         args = parser.parse_args()
         args.output = release_output(args.output)

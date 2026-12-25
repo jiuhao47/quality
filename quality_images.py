@@ -8,17 +8,19 @@ from functools import cache
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict, cast
 import urllib.request
 
 TOOL_ROOT = Path(__file__).resolve().parent
-VERSION = "0.0.2"
+VERSION = "0.1.0-rc.1"
+TOOLCHAIN_VERSION = "0.0.2"
 RELEASE_FILE = TOOL_ROOT / "release-images.json"
 
 PRETTIER_FORMATS = {
@@ -85,10 +87,22 @@ class ImageSpec(TypedDict):
     tag: str
     id: str
     config_id: str
-    archive: str
-    sha256: str
-    url: str
     pull: str
+    image_version: NotRequired[str]
+    platform: NotRequired[str]
+    sources: NotRequired[str]
+    archive: NotRequired[str]
+    sha256: NotRequired[str]
+    url: NotRequired[str]
+
+
+@dataclass(frozen=True)
+class ImageSelection:
+    profile: str
+    image: str
+    reference: str
+    local: bool
+    version: str
 
 
 @dataclass(frozen=True)
@@ -178,15 +192,48 @@ def release_output(output: Path | None) -> Path:
     return Path(settings.cache_root) / "release-staging" / f"v{VERSION}"
 
 
+def read_manifest(path: Path) -> tuple[str, dict[str, ImageSpec]]:
+    """Read a component lock independently of the CLI version that produced it."""
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("version"), str):
+        raise ValueError(f"invalid release manifest: {path}")
+    profiles: dict[str, ImageSpec] = {}
+    digest = r"sha256:[0-9a-f]{64}"
+    for profile in PROFILES:
+        if profile not in manifest:
+            continue
+        spec = manifest[profile]
+        if not isinstance(spec, dict) or not spec.get("tag") or not spec.get("id"):
+            raise ValueError(f"{profile}: invalid image identity in {path}")
+        pull = spec.get("pull", "")
+        if pull and (
+            not isinstance(pull, str) or not re.fullmatch(r"[^@\s-][^@\s]*@" + digest, pull)
+        ):
+            raise ValueError(f"{profile}: expected a registry reference pinned by digest")
+        if "archive" not in spec and (
+            not pull
+            or not spec.get("image_version")
+            or spec.get("platform") != "linux/amd64"
+            or not re.fullmatch(digest, str(spec["id"]))
+            or not re.fullmatch(digest, str(spec.get("config_id", "")))
+        ):
+            raise ValueError(f"{profile}: invalid or incomplete linux/amd64 image in {path}")
+        profiles[profile] = cast(ImageSpec, spec)
+    return manifest["version"], profiles
+
+
 def release_manifest(path: Path = RELEASE_FILE, *, checkout: bool = False) -> dict[str, ImageSpec]:
     if not path.is_file():
         return {}
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    if manifest["version"] != VERSION:
-        if checkout:
-            return {}
+    version, profiles = read_manifest(path)
+    if version != VERSION and not checkout:
         raise ValueError("installation version mismatch; rerun the release installer")
-    return {profile: manifest[profile] for profile in PROFILES if profile in manifest}
+    release = {}
+    for profile, spec in profiles.items():
+        image_version = spec.setdefault("image_version", version)
+        if version == VERSION or image_version == TOOLCHAIN_VERSION:
+            release[profile] = spec
+    return release
 
 
 def available_release() -> dict[str, ImageSpec]:
@@ -229,29 +276,43 @@ def inspect_image(reference: str) -> str | None:
 
 
 def archive_image_ids(spec: ImageSpec) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((spec["id"], spec.get("config_id", spec["id"]))))
+    # Classic Docker reports the config digest. Containerd may report the
+    # pushed manifest digest instead of the original builder's local ID.
+    identities = [spec["id"], spec.get("config_id", spec["id"])]
+    if pull := spec.get("pull"):
+        identities.append(pull.partition("@")[2])
+    return tuple(dict.fromkeys(identities))
 
 
-def installed_image(
-    profile: str, release: dict[str, ImageSpec], *, prefer_local: bool = False
-) -> str | None:
+def select_image(
+    profile: str, release: dict[str, ImageSpec], *, prefer_local: bool | None = None
+) -> ImageSelection | None:
+    """Use one resolution order for execution, availability and version reporting."""
+    if prefer_local is None:
+        prefer_local = not RELEASE_FILE.is_file()
     for candidate in (profile, PROFILE_PROVIDERS.get(profile)):
         if not candidate:
             continue
         spec = release.get(candidate)
         if prefer_local or not release:
-            reference = inspect_image(LOCAL_IMAGES[candidate])
-            if reference:
-                return reference
+            local = LOCAL_IMAGES[candidate]
+            image = inspect_image(local)
+            if image:
+                return ImageSelection(candidate, image, local, True, TOOLCHAIN_VERSION)
         if not spec:
             continue
-        references = [*archive_image_ids(spec)]
-        if spec.get("pull"):
-            references.insert(0, spec["pull"])
+        identities = archive_image_ids(spec)
+        references = list(identities)
+        if pull := spec.get("pull"):
+            references.insert(0, pull)
         for reference in references:
             image = inspect_image(reference)
             if image:
-                return image
+                if image not in identities:
+                    raise ValueError(f"{candidate}: {reference} resolves to an unexpected image")
+                return ImageSelection(
+                    candidate, image, reference, False, spec.get("image_version", VERSION)
+                )
     return None
 
 
@@ -259,12 +320,11 @@ def runtime_image(
     profile: str, release: dict[str, ImageSpec], *, fetch: bool = False
 ) -> str | None:
     settings = docker_settings()
-    prefer_local = not RELEASE_FILE.is_file()
-    image = installed_image(profile, release, prefer_local=prefer_local)
-    if image is None and fetch and settings and settings.auto_install and profile in release:
+    selected = select_image(profile, release)
+    if selected is None and fetch and settings and settings.auto_install and profile in release:
         provision_images([profile], release, quiet_stdout=True)
-        return installed_image(profile, release)
-    return image
+        selected = select_image(profile, release, prefer_local=False)
+    return selected.image if selected else None
 
 
 def build_image(profile: str, image: str | None = None) -> None:
@@ -285,7 +345,7 @@ def build_image(profile: str, image: str | None = None) -> None:
 def load_archive(spec: ImageSpec, archive: Path, *, to_stderr: bool = False) -> None:
     with archive.open("rb") as source:
         checksum = hashlib.file_digest(source, "sha256").hexdigest()
-    if checksum != spec["sha256"]:
+    if checksum != spec.get("sha256"):
         raise ValueError(f"checksum mismatch for {archive.name}")
     identities = archive_image_ids(spec)
     existing_tag = inspect_image(spec["tag"])
@@ -300,45 +360,74 @@ def load_archive(spec: ImageSpec, archive: Path, *, to_stderr: bool = False) -> 
         raise ValueError(f"loaded image {spec['tag']} does not match the release")
 
 
+def offline_image(profile: str, spec: ImageSpec, directory: Path) -> tuple[ImageSpec, Path]:
+    # Legacy releases carried the checksums inside the host bundle. OCI releases
+    # can export a subset later without changing a single byte of that bundle.
+    if "archive" not in spec:
+        index = directory / "offline-images.json"
+        if not index.is_file():
+            raise ValueError(f"{profile}: missing offline index {index}")
+        _, entries = read_manifest(index)
+        entry = entries.get(profile)
+        if not entry:
+            raise ValueError(f"{profile}: no archive in {index}")
+        if any(entry.get(key) != spec.get(key) for key in ("id", "config_id", "tag", "pull")):
+            raise ValueError(f"{profile}: offline image does not match the release")
+        spec = entry
+    name = spec.get("archive", "")
+    if not name or Path(name).name != name or not (directory / name).is_file():
+        raise ValueError(f"{profile}: missing or invalid archive {name!r} in {directory}")
+    return spec, directory / name
+
+
 def provision_images(
     profiles: Iterable[str],
     release: dict[str, ImageSpec],
     archive_dir: Path | None = None,
     *,
     quiet_stdout: bool = False,
+    prefer_local: bool = False,
 ) -> None:
     output = sys.stderr if quiet_stdout else sys.stdout
     for profile in profiles:
-        if release and profile not in release:
-            raise ValueError(f"component {profile!r} is unavailable in this release")
-        present = installed_image(profile, release)
+        present = select_image(profile, release, prefer_local=prefer_local)
         if present:
-            print(f"{profile} · already installed", file=output, flush=True)
+            print(f"{profile} · already installed ({present.reference})", file=output, flush=True)
             continue
         if not release:
             if archive_dir is not None:
                 raise ValueError("--from requires an installed release")
             build_image(profile)
             continue
+        if profile not in release:
+            raise ValueError(f"component {profile!r} is unavailable in this release")
         spec = release[profile]
         if archive_dir is not None:
-            load_archive(spec, archive_dir / spec["archive"], to_stderr=quiet_stdout)
-        elif spec.get("pull"):
+            entry, archive = offline_image(profile, spec, archive_dir)
+            load_archive(entry, archive, to_stderr=quiet_stdout)
+            continue
+        if quiet_stdout:
+            print(f"quality: Fetching {profile} image", file=sys.stderr, flush=True)
+        if pull := spec.get("pull"):
             subprocess.run(
-                docker_command("image", "pull", spec["pull"]),
+                docker_command("image", "pull", pull),
                 stdout=sys.stderr if quiet_stdout else None,
                 check=True,
             )
-            if not inspect_image(spec["pull"]):
+            if not select_image(profile, release, prefer_local=False):
                 raise ValueError(f"could not verify the pulled image for {profile}")
         else:
+            name = spec.get("archive", "")
+            url = spec.get("url")
+            if not url or not name or Path(name).name != name:
+                raise ValueError(f"{profile}: no downloadable archive for this release")
             with tempfile.TemporaryDirectory(
                 prefix="quality-image-", dir=docker_cache("downloads")
             ) as directory:
-                archive = Path(directory) / spec["archive"]
+                archive = Path(directory) / name
                 print(f"Downloading {archive.name}", file=output, flush=True)
                 with (
-                    urllib.request.urlopen(spec["url"], timeout=60) as response,
+                    urllib.request.urlopen(url, timeout=60) as response,
                     archive.open("wb") as target,
                 ):
                     shutil.copyfileobj(response, target)

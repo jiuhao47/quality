@@ -33,6 +33,7 @@ from quality_images import (
     PRETTIER_FORMATS,
     RELEASE_FILE,
     TOOL_ROOT,
+    TOOLCHAIN_VERSION,
     VERSION,
     ImageSpec,
     available_release,
@@ -44,6 +45,7 @@ from quality_images import (
     install_profiles,
     provision_images,
     runtime_image,
+    select_image,
 )
 
 EXCLUDED_PARTS = {
@@ -861,7 +863,8 @@ def doctor(args: argparse.Namespace) -> int:
     release = available_release()
     healthy = True
     for profile in ("core",) if args.image else CAPABILITIES:
-        image = inspect_image(args.image) if args.image else runtime_image(profile, release)
+        choice = None if args.image else select_image(profile, release)
+        image = choice.image if choice else inspect_image(args.image) if args.image else None
         if image is None:
             print(f"{profile} · missing · {image_hint(profile)}")
             healthy = healthy and profile != "core"
@@ -876,13 +879,25 @@ def doctor(args: argparse.Namespace) -> int:
             ),
             text=True,
         ).strip()
-        if (profile == "core" or release) and version != VERSION:
-            print(
-                f"{profile} · expected {VERSION}, found {version or 'unlabelled'} · {image_hint(profile)}"
+        expected = choice.version if choice else TOOLCHAIN_VERSION
+        source = str(args.image)
+        provider = choice.profile if choice else profile
+        if choice:
+            source = f"local {choice.reference}" if choice.local else f"locked {provider}"
+        lock = release.get(provider)
+        if lock:
+            source += f" · pinned {lock.get('image_version', VERSION)} {lock['id'][:19]}"
+        print(f"{profile} · {version or 'unlabelled'} · {image[:19]} · {source}")
+        if version != expected:
+            hint = (
+                "select a compatible --image"
+                if args.image
+                else f"run 'quality build {provider}'"
+                if choice and choice.local
+                else image_hint(profile)
             )
+            print(f"  expected image version {expected} · {hint}")
             healthy = False
-            continue
-        print(f"{profile} · {version or 'local image'} · {image[:19]}")
     return 0 if healthy else 1
 
 
@@ -918,6 +933,9 @@ WORKFLOW_CHECKS = [
     ],
 ]
 CHECK_CAPABILITIES = (
+    "hygiene",
+    "python",
+    "rust",
     "python:types",
     "javascript:lint",
     "typescript:types",
@@ -1178,6 +1196,52 @@ def check_profile(kind: str) -> str:
     if kind == "go-vet":
         return COMPONENTS["go:analysis"]
     return COMPONENTS[kind]
+
+
+MODULE_CONFIGS = {"go:analysis": "go.mod", "go-vet": "go.mod", "rust:analysis": "Cargo.toml"}
+CONFIG_REQUIREMENTS = {
+    **MODULE_CONFIGS,
+    "javascript:lint": "ESLint configuration",
+    "typescript:types": "tsconfig.json",
+    "schema:check": "quality.schemas",
+    "kubernetes:check": "quality.kubernetes",
+}
+
+
+def check_catalog() -> dict[str, dict]:
+    """Describe the same capabilities accepted by check, plan and MCP."""
+    tools = {
+        "hygiene": ["hygiene"],
+        "rust": ["rustfmt"],
+        "go:analysis": ["go", "staticcheck"],
+        "rust:analysis": ["cargo", "clippy"],
+        "kubernetes:check": ["kubeconform"],
+        "schema:check": ["check-jsonschema"],
+        "github-actions:lint": [cmd[0] for cmd in WORKFLOW_CHECKS],
+        "java:lint": ["checkstyle"],
+        "dockerfile:lint": ["hadolint"],
+        "javascript:lint": ["eslint"],
+        "typescript:types": ["tsc"],
+    }
+    for kind, (_, command) in {**FILE_CHECKS, **EXTRA_CHECKS}.items():
+        tools[kind] = [command[0]]
+    catalog = {}
+    for kind in CHECK_CAPABILITIES:
+        component = check_profile(kind)
+        record = {
+            "component": component,
+            "install_aliases": list(CAPABILITIES[component]),
+            "tools": tools[kind],
+            "scope": "module"
+            if kind in MODULE_CONFIGS
+            else "project"
+            if kind == "typescript:types"
+            else "file",
+        }
+        if kind in CONFIG_REQUIREMENTS:
+            record["requires"] = CONFIG_REQUIREMENTS[kind]
+        catalog[kind] = record
+    return catalog
 
 
 def selected_checks(args: argparse.Namespace) -> tuple[str, ...]:
@@ -1462,8 +1526,8 @@ def docker_runner(
             "--workdir",
             "/workspace",
         )
-        if not RELEASE_FILE.is_file() or args.image:
-            docker += ["--mount", docker_mount(TOOL_ROOT, "/opt/quality", readonly=True)]
+        # Keep the worker protocol in sync with this CLI across toolchain upgrades.
+        docker += ["--mount", docker_mount(TOOL_ROOT, "/opt/quality", readonly=True)]
         if interactive:
             docker.append("-i")
         elif args.command == "shell" and sys.stdin.isatty():
@@ -1670,22 +1734,35 @@ def tools_command(paths: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="quality tools")
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("list", help="show installed and available capabilities")
+    sub.add_parser("checks", help="describe --capability checks, tools and scope as JSON")
     add = sub.add_parser("add", help="install named capabilities")
     add.add_argument(
         "--from", type=Path, dest="archive_dir", help="load release images from a local directory"
     )
     add.add_argument("names", nargs="+", metavar="CAPABILITY")
     args = parser.parse_args(paths)
+    if args.action == "checks":
+        print(json.dumps(check_catalog(), indent=2))
+        return 0
     if shutil.which("docker") is None:
         raise RuntimeError("Docker CLI unavailable; run 'quality doctor'")
     release = available_release()
     if args.action == "add":
-        provision_images(install_profiles(args.names), release, args.archive_dir)
+        provision_images(
+            install_profiles(args.names),
+            release,
+            args.archive_dir,
+            prefer_local=not RELEASE_FILE.is_file(),
+        )
     else:
         for profile, capabilities in CAPABILITIES.items():
-            present = runtime_image(profile, release)
-            status = "installed" if present else "available"
-            print(f"{profile:<19} {status:<10} {' '.join(capabilities)}")
+            choice = select_image(profile, release)
+            status = "installed" if choice else "available"
+            source = ""
+            if choice:
+                via = choice.reference if choice.local else f"locked {choice.profile}"
+                source = f" · {via} {choice.image[:19]}"
+            print(f"{profile:<19} {status:<10} {' '.join(capabilities)}{source}")
     return 0
 
 

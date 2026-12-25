@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import shutil
 import subprocess
@@ -13,7 +12,7 @@ from pathlib import Path
 
 
 # The install script is copied beside the module in the release bundle.
-from quality_images import install_profiles, provision_images, release_manifest
+from quality_images import VERSION, install_profiles, provision_images, release_manifest
 
 SKILL = Path("skills/local-quality/SKILL.md")
 FILES = (
@@ -45,17 +44,18 @@ def install(args: argparse.Namespace, bundle: Path) -> None:
             raise ValueError(f"unknown Agent: {agent}")
 
     release_file = bundle / "release-images.json"
-    release = json.loads(release_file.read_text(encoding="utf-8"))
-    version = release["version"]
+    release = release_manifest(release_file)
+    if "core" not in release:
+        raise ValueError("missing Core in release-images.json")
     releases = data / "quality/releases"
-    target = releases / version
+    target = releases / VERSION
     launcher = home / ".local/bin/quality"
     managed = launcher.is_symlink() and launcher.resolve().is_relative_to(releases.resolve())
     if os.path.lexists(launcher) and not managed:
         raise ValueError(f"existing launcher left in place: {launcher}")
-    if (
-        target.exists()
-        and not (target / "release-images.json").read_bytes() == release_file.read_bytes()
+    existing = target / "release-images.json"
+    if target.is_symlink() or (
+        existing.exists() and existing.read_bytes() != release_file.read_bytes()
     ):
         raise ValueError(f"existing release differs: {target}")
 
@@ -63,22 +63,21 @@ def install(args: argparse.Namespace, bundle: Path) -> None:
     if args.with_full:
         names.append("full")
     profiles = install_profiles(names)
-    provision_images(profiles, release_manifest(release_file), args.image_dir)
-
-    if not target.exists():
-        releases.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".install-", dir=releases) as directory:
-            staged = Path(directory) / version
-            staged.mkdir()
+    releases.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".install-", dir=releases) as directory:
+        staged = Path(directory) / VERSION
+        staged.mkdir()
+        for name in FILES:
+            shutil.copy2(bundle / name, staged / name)
+        (staged / "quality").chmod(0o755)
+        provision_images(profiles, release, args.image_dir)
+        if target.exists():
+            # The manifest is unchanged. Repair only managed files, atomically
+            # replacing each so the running version never sees a partial file.
             for name in FILES:
-                shutil.copy2(bundle / name, staged / name)
-            (staged / "quality").chmod(0o755)
+                (staged / name).replace(target / name)
+        else:
             staged.rename(target)
-    launcher.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".quality-", dir=launcher.parent) as directory:
-        staged_link = Path(directory) / launcher.name
-        staged_link.symlink_to(target / "quality")
-        staged_link.replace(launcher)
 
     for agent in agents:
         skill = skill_dirs[agent] / SKILL
@@ -90,7 +89,13 @@ def install(args: argparse.Namespace, bundle: Path) -> None:
             destination.write((bundle / SKILL).read_bytes())
         print(f"Installed {agent} skill at {skill}")
 
-    print(f"Installed quality {version} at {launcher}")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".quality-", dir=launcher.parent) as directory:
+        staged_link = Path(directory) / launcher.name
+        staged_link.symlink_to(target / "quality")
+        staged_link.replace(launcher)
+
+    print(f"Installed quality {VERSION} at {launcher}")
     if str(launcher.parent) not in os.get_exec_path():
         print('Add to your shell profile: export PATH="$HOME/.local/bin:$PATH"')
     print(f"Try: {launcher} doctor")
