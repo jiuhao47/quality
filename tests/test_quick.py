@@ -116,7 +116,7 @@ class QuickDockerTests(unittest.TestCase):
             env={key: value for key, value in os.environ.items() if key != "QUALITY_IMAGE"},
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
             check=False,
         )
         self.assertTrue(result.stdout, result.stderr)

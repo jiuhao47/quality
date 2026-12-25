@@ -17,7 +17,8 @@ class ContainerTests(unittest.TestCase):
             [str(ENTRY), "--project", str(root), command, *paths],
             capture_output=True,
             text=True,
-            timeout=120,
+            # A full lint pass can start a dozen separate image workers.
+            timeout=360 if command == "lint-all" else 120,
         )
 
     def test_multilanguage_format_and_static_checks_on_unrelated_project(self):

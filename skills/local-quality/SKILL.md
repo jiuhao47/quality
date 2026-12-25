@@ -35,5 +35,8 @@ the owning Cargo project. Use `javascript:lint` or `typescript:types` for
 ESLint or TypeScript. These need the project's configuration and dependencies.
 
 Report findings (1) separately from incomplete coverage (2). Read `report_uri`
-for full diagnostics. Explain skips and blockers. Use `quality doctor` for
+for full diagnostics and follow `next_uri` for additional pages. Use
+`quality://checks` or `quality tools checks` for check names and scope.
+Explain skips, `not_run` checks and blockers. Inspect the list of formatted
+paths before retrying a failed write. Use `quality doctor` for
 Docker issues. Only install components when authorized.

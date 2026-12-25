@@ -88,17 +88,28 @@ your Docker profile.
 For checks and previews, choose `quick`, `format-check`, `check`, `hygiene`,
 `type-check`, `go-vet` or `lint-all` as the mode. For specific checks, use
 `{"files":["app.py"],"capabilities":["python:types"]}` to select `check`
-mode. The resource `quality://capabilities` lists accepted names.
+mode. The resource `quality://capabilities` lists accepted names. Read
+`quality://checks` or run `quality tools checks` without Docker to see the
+component, install aliases, tools, configuration and scope for each check.
 
 Clients can request progress notifications with a progress token. Successful
 checks normally return just `{"status":"passed","checked":2}`. Findings
 return `issues`. Skipped files, missing components and environment blockers
-make coverage `incomplete` and set `isError`. An unresolved import diagnosed by Pyright remains a finding
-with a hint to check the project environment. The summary shows up to ten
-diagnostics of each kind per worktree. Read the returned `report_uri` via
-`resources/read` for full details. The process retains the eight most recent
-such reports in memory. Clients without resource support can pass
-`"details":true` on a check or format call.
+make coverage `incomplete` and set `isError`. An unresolved import diagnosed
+by Pyright remains a finding with a hint to check the project environment.
+A preview can run during a read-only check. Formatting holds both operations
+until its workers finish.
+
+Default MCP summaries share an 8 KiB response budget across worktrees.
+Large results include counts, examples and a `report_uri`. Read it with
+`resources/read` in the same session. Small reports return the original
+JSON object. For paged reports, follow `next_uri` until absent. Each record
+gives a JSON `path` of keys and array indexes and the corresponding `value`.
+Join split strings in `offset` order. The server keeps up to eight reports
+and 16 MiB total. A report too large to cache returns `report_error` and
+retains the changed paths when they fit. Clients without resource support
+can set `"details":true` on the initial check or format call. Avoid rerunning
+a write just to read its report.
 
 ### Preview scope or request a compact CLI report
 
@@ -112,10 +123,11 @@ MCP, `plan` and `--compact` require explicit files. They resolve paths under
 the chosen root and group files by the nearest nested Git repository or
 worktree. Files outside the root, symlinks, excluded files and empty
 selections produce incomplete coverage. Read-only checks still run on
-eligible files. Writes require one worktree and a formatter for every selected
-file. A preview reports configuration files found on disk. Native ignore rules and component
-availability are verified during execution. The existing `--json` reports
-and directory-based CLI commands remain available.
+eligible files. Agent writes require one worktree and a formatter for every
+selected file. A preview lists configuration files found on disk. Execution
+checks native ignore rules and component availability. If a formatter fails
+after writing, inspect the changed paths and diagnostics. Preflight does
+not roll back changes.
 
 When the same project has a different absolute path in a client container,
 supply a trusted alias at startup. For example,
@@ -166,10 +178,13 @@ quality tools add cpp java
 quality tools add rust:analysis
 ```
 
-For offline installation, keep the release bundle and desired image archives
-in one directory:
+For offline installation, keep the installer, host bundle, `offline-images.json`,
+selected archives and `SHA256SUMS` together. Older bundles include the archive
+index internally. Verify the files before installing. Both commands below
+use local images or verified archives only.
 
 ```sh
+sha256sum -c SHA256SUMS
 sh install.sh --bundle ./quality-linux-x86_64.tar.gz --tools cpp,java
 quality tools add rust:analysis --from /path/to/release-assets
 ```
@@ -315,12 +330,49 @@ Use absolute paths.
 - `cache_root` holds temporary work and downloads. It also supplies defaults
   for release staging (`release-staging/vVERSION`) and source caching
   (`debian-sources`). Explicit script arguments take precedence.
-- `manifest` points a source checkout at a trusted `release-images.json` of
-  the same version. Local builds take precedence. Installed releases always
-  use their bundled manifest.
+- `manifest` points a source checkout at a trusted `release-images.json`.
+  A checkout can use a different CLI release with compatible toolchain
+  versions. Local builds take precedence in checkouts. Installed releases
+  use their bundled manifest. `quality doctor` shows the selected image ID,
+  provider, version and any local override.
 - `auto_install = true` allows checks, formatting, `run` and `shell` to fetch
   missing components from the manifest. This is off by default. Downloads
   run on the host, independently of the container network setting.
+
+## Migrate from 0.0.2
+
+Full reports retain `version` for the host and use `report_version: 1` for
+the JSON schema. Existing consumers can keep reading `status`, `checked`,
+`files` and `diagnostics`. A check in `checks` contains its targets, status
+and zero-based indexes into `diagnostics`. For explicit inputs, `coverage`
+counts requested, completed, partial and uncovered files separately from
+targets. Three Go inputs in one module can have `completed: 3`, `targets: 1`
+and the historical `checked: 1`. Module completion means the tool ran on
+that module. Native formatter ignores in format-only mode remain allowed.
+
+Explicit excluded, binary and inapplicable files now give exit 2, even when
+other files pass or have findings. Directory discovery skips inapplicable
+files. Automatic `lint-all` lists missing TypeScript and ESLint configuration
+in `not_run`. Request `typescript:types` explicitly to require type checking.
+For CI, preserve both kinds of failure and save the report even on exit 2.
+
+```sh
+status=0
+quality check --json --capability python:types -- src/app.py >result.json || status=$?
+case "$status" in
+  0) echo "Checks passed" ;;
+  1) echo "Review the diagnostics" ;;
+  2) echo "Inspect coverage and diagnostics before retrying" ;;
+esac
+exit "$status"
+```
+
+Reinstall the same bundle to restore missing managed files. The installer
+preserves custom Skills and configuration. To roll back, rerun the previous
+version's installer with its matching bundle and images. Keep old versions
+and the sources referenced by each release. Version 0.0.1 follows the Docker
+CLI context and uses the host UID directly. Use a standard rootful engine
+for that version. Its Ruff cache can fail on a rootless engine.
 
 ## Build and package
 
@@ -329,14 +381,56 @@ Use absolute paths.
 ./quality tools add cpp java rust
 ./quality build
 QUALITY_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v
-python3 scripts/package-release.py --output dist/v0.0.2
-python3 scripts/debian-sources.py --output dist/v0.0.2 --cache /tmp/quality-sources
 ```
 
-`./quality build` builds every release component. Use `./quality build COMPONENT`
-to rebuild a single component. To publish immutable
-references, add `--push-registry ghcr.io/OWNER/quality` to the package command.
-Upload the versioned archives, installer bundle, and corresponding sources.
+Use `./quality build COMPONENT` for an affected component. The CLI ships
+its worker and mounts it read-only for both installed and source runs.
+Use a fresh staging directory for every release. The commands below describe
+the release process for maintainers. A push publishes images to the registry.
+
+For a host-only update, use a previously verified OCI manifest. No Docker
+engine, image export or push is needed. Keep the referenced source indexes
+and their assets available.
+
+```sh
+python3 scripts/package-release.py --manifest "$previous/release-images.json" --output "$stage"
+```
+
+For the first registry migration, build all components or pass their exact
+image references as overrides. Collect sources against the staged identities.
+An optional `--reuse-sources /path/to/public-v0.0.1` on the source command
+checks the old archive checksums and compares package contents before reuse.
+
+```sh
+registry=ghcr.io/jiuhao47/quality
+python3 scripts/package-release.py --output "$stage" --push-registry "$registry"
+python3 scripts/debian-sources.py --output "$stage" --cache "$cache"
+(cd "$stage" && sha256sum -c SHA256SUMS)
+```
+
+For a component update, supply the last OCI manifest and only the changed
+components. Rebuild dependents if their base changed. Verify all image digests
+with anonymous pulls on linux/amd64 and check the source links before making
+the installer and its matching assets public. Keep the previous download
+available until a clean public install succeeds.
+
+```sh
+./quality build prettier
+python3 scripts/package-release.py --output "$stage" --manifest "$previous/release-images.json" \
+  --push-registry "$registry" --prettier quality-prettier:local
+python3 scripts/debian-sources.py --output "$stage" --cache "$cache"
+```
+
+For offline delivery, export Core and the requested tools on a connected
+machine. Use the original installer, host bundle and manifest together.
+Include the generated source materials and checksums.
+
+```sh
+python3 scripts/package-release.py --manifest "$stage/release-images.json" --offline markdown --output "$offline"
+python3 scripts/debian-sources.py --manifest "$offline/offline-images.json" --output "$offline" --cache "$cache"
+(cd "$offline" && sha256sum -c SHA256SUMS)
+```
+
 See [third-party software](THIRD_PARTY.md) for source and license locations.
 
 Quality is Apache-2.0. See the [license](LICENSE) and [origin](ORIGIN.md).

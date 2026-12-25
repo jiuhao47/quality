@@ -1,0 +1,16 @@
+name: Quality tests
+
+"on": [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test the host CLI, MCP and release tooling without Docker
+        run: python3 -m unittest discover -s tests -v
