@@ -78,9 +78,9 @@ def export_image(output: Path, profile: str, image: str, tag: str) -> dict:
     return {"archive": archive.name, "sha256": sha256(archive)}
 
 
-def locked_images(manifest: Path) -> tuple[str, dict]:
+def locked_images(manifest: Path, profiles=images.PROFILES) -> tuple[str, dict]:
     version, entries = images.read_manifest(manifest)
-    for profile in LOCAL_IMAGES:
+    for profile in profiles:
         spec = entries.get(profile)
         if not spec or "archive" in spec:
             raise ValueError(f"{profile} requires a pinned OCI entry in {manifest}")
@@ -153,8 +153,8 @@ def package(
 
 
 def offline(output: Path, manifest: Path, tools: str) -> None:
-    version, entries = locked_images(manifest)
     profiles = images.install_profiles(["core", *tools.split(",")])
+    version, entries = locked_images(manifest, profiles)
     # Copy the original host package, including its byte-identical release manifest.
     with tarfile.open(manifest.parent / BUNDLE) as bundle:
         embedded = bundle.extractfile(MANIFEST)

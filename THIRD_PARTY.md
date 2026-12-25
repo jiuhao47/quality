@@ -6,8 +6,11 @@ inside the Linux Docker images retain their upstream licenses.
 - **Debian packages.** The images retain Debian's copyright and license files
   under `/usr/share/doc` and `/usr/share/common-licenses`. Each image's
   `*-debian-packages.tsv` release asset lists its installed binary and source
-  package versions. Download corresponding source from the
-  `debian-sources-*.tar` assets alongside the images. Each package directory
+  package versions. Each registry entry in
+  `release-images.json` links to a versioned source index via `sources`.
+  Its `files` map gives download locations and SHA-256 checksums for the
+  corresponding `debian-sources-*.tar` archives and package tables.
+  Offline exports provide a local index and source archives. Each package directory
   contains its Debian source control file, upstream tarballs and Debian
   packaging files. The packages are unmodified Debian binaries.
 - **Go and Go tools.** The Go LICENSE and PATENTS files and the licenses of

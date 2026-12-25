@@ -57,6 +57,7 @@ class PublishingTests(unittest.TestCase):
             output=manifest.parent,
             manifest=manifest,
             cache=self.root / "cache",
+            reuse_sources=None,
             **{p.replace("-", "_"): None for p in images.PROFILES},
         )
 
@@ -268,3 +269,32 @@ class PublishingTests(unittest.TestCase):
                 index["files"][tar.name]["sha256"], hashlib.sha256(outputs[-1]).hexdigest()
             )
         self.assertEqual(outputs[0], outputs[1])
+
+    def test_published_debian_archive_reuse_requires_matching_bytes_and_checksum(self):
+        reuse = self.collect.__globals__["reuse_debian"]
+        cache = self.root / "cache"
+        folder = cache / "pkg/1.0"
+        folder.mkdir(parents=True)
+        source = folder / "pkg.dsc"
+        source.write_text("content")
+        published = self.root / "published"
+        published.mkdir()
+        name = "debian-sources-01.tar"
+        archive = published / name
+        with tarfile.open(archive, "w") as bundle:
+            bundle.add(source, arcname="pkg/1.0/pkg.dsc")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (published / "SHA256SUMS").write_text(f"{digest}  ./{name}\n")
+        spec = self.lock["core"] | {"archive": "core.tar.gz", "url": f"{BASE}/core.tar.gz"}
+        (published / "release-images.json").write_text(
+            json.dumps({"version": "0.0.1", "core": spec})
+        )
+        source.chmod(0o600)
+        self.assertEqual(
+            reuse(published, [folder], cache), {name: {"url": f"{BASE}/{name}", "sha256": digest}}
+        )
+        source.write_text("changed")
+        self.assertEqual(reuse(published, [folder], cache), {})
+        archive.write_text("bad")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            reuse(published, [folder], cache)

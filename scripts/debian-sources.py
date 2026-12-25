@@ -235,14 +235,55 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def index_sources(output: Path, version: str, base: str, images: dict[str, str]) -> None:
+def reuse_debian(directory: Path, dirs: list[Path], cache: Path) -> dict[str, dict]:
+    """Reference verified, published source tarballs even when tar metadata differs."""
+    version, entries = read_manifest(directory / "release-images.json")
+    url = entries.get("core", {}).get("url", "")
+    base = url.rpartition("/")[0]
+    if not base.startswith("https://") or not base.endswith(f"/releases/download/v{version}"):
+        raise ValueError(f"expected a published archive release in {directory}")
+    sums = {}
+    for line in (directory / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split(maxsplit=1)
+        sums[name.removeprefix("./")] = digest
+    wanted = {
+        file.relative_to(cache).as_posix(): file
+        for folder in dirs
+        for file in folder.iterdir()
+        if file.name != ".complete"
+    }
+    reused = {}
+    for path in sorted(directory.glob("debian-sources-*.tar")):
+        digest = sha256(path)
+        if digest != sums.get(path.name):
+            raise ValueError(f"checksum mismatch for {path}")
+        with tarfile.open(path) as archive:
+            for member in archive:
+                file = wanted.pop(member.name, None)
+                if file is None:
+                    continue
+                source = archive.extractfile(member) if member.isfile() else None
+                if not source or member.size != file.stat().st_size:
+                    return {}
+                with source, file.open("rb") as cached:
+                    while chunk := cached.read(1024 * 1024):
+                        if source.read(len(chunk)) != chunk:
+                            return {}
+                reused[path.name] = {"url": f"{base}/{path.name}", "sha256": digest}
+    return {} if wanted else reused
+
+
+def index_sources(
+    output: Path, version: str, base: str, images: dict[str, str], reused: dict
+) -> None:
     names = [f"{profile}-debian-packages.tsv" for profile in images]
     names.extend(path.name for path in sorted(output.glob("debian-sources-*.tar")))
     names.extend(name for name in UPSTREAM_SOURCES if (output / name).is_file())
     files = {name: {"url": base + name, "sha256": sha256(output / name)} for name in names}
     index = output / "source-index.json"
     index.write_text(
-        json.dumps({"version": version, "images": images, "files": files}, indent=2) + "\n",
+        json.dumps({"version": version, "images": images, "files": files | reused}, indent=2)
+        + "\n",
         encoding="utf-8",
     )
     with (output / "SHA256SUMS").open("a", encoding="utf-8") as sums:
@@ -316,19 +357,30 @@ def collect(args: argparse.Namespace) -> None:
                 print(f"{index}/{len(packages)} packages processed", flush=True)
     if failures:
         raise RuntimeError("Unavailable Debian sources:\n" + "\n".join(sorted(failures)))
-    save_sources(sorted(dirs), args.output, args.cache)
+    reused = {}
+    if args.reuse_sources:
+        if not base:
+            raise ValueError("--reuse-sources requires an online release with a source index")
+        reused = reuse_debian(args.reuse_sources, dirs, args.cache)
+    if not reused:
+        save_sources(sorted(dirs), args.output, args.cache)
     for name, url in UPSTREAM_SOURCES.items():
         if (name.startswith("hadolint-") and "dockerfile-lint" in images) or (
             name.startswith("checkstyle-") and "java-lint" in images
         ):
             fetch(url, args.output / name)
-    index_sources(args.output, release_version, base, images)
+    index_sources(args.output, release_version, base, images, reused)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cache", type=Path)
+    parser.add_argument(
+        "--reuse-sources",
+        type=Path,
+        help="reuse matching Debian archives from a published archive release",
+    )
     parser.add_argument(
         "--manifest", type=Path, help="collect only locked release or offline images"
     )
