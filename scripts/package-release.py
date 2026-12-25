@@ -171,7 +171,7 @@ def offline(output: Path, manifest: Path, tools: str) -> None:
         exact = {profile: spec}
         images.provision_images([profile], exact)
         selected = images.select_image(profile, exact, prefer_local=False)
-        if not selected or inspect(selected.image)["config_id"] != spec["config_id"]:
+        if not selected:
             raise ValueError(f"{profile} does not match the locked image")
         archives[profile] = {**spec, **export_image(output, profile, selected.image, spec["tag"])}
     index = {"version": version, **archives}

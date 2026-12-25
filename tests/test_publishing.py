@@ -204,9 +204,7 @@ class PublishingTests(unittest.TestCase):
         ]
         with (
             patch.object(images, "inspect_image", return_value=CONFIG),
-            patch.dict(
-                self.main.__globals__, inspect=lambda _: {"config_id": CONFIG}, export_image=export
-            ),
+            patch.dict(self.main.__globals__, export_image=export),
             patch.object(subprocess, "Popen", side_effect=AssertionError),
         ):
             self.main(args)
@@ -222,6 +220,30 @@ class PublishingTests(unittest.TestCase):
         self.manifest.write_text(self.manifest.read_text() + "\n")
         with self.assertRaisesRegex(ValueError, "does not match"):
             self.main(args)
+
+    def test_offline_export_accepts_pulled_manifest_digest_and_rejects_unknown_id(self):
+        self.package()
+        args = ["--manifest", str(self.manifest), "--offline", "core"]
+        with (
+            patch.object(images, "inspect_image", return_value="sha256:" + "f" * 64),
+            self.assertRaisesRegex(ValueError, "unexpected image"),
+        ):
+            self.main([*args, "--output", str(self.root / "wrong")])
+
+        # A containerd pull can report the manifest ID without a config.digest annotation.
+        def export(output, profile, image, tag):
+            self.assertEqual(image, DIGEST)
+            return {"archive": "core.tar.gz", "sha256": "a" * 64}
+
+        directory = self.root / "pulled"
+        with (
+            patch.object(images, "inspect_image", return_value=DIGEST),
+            patch.object(subprocess, "Popen", side_effect=AssertionError),
+            patch.dict(self.main.__globals__, export_image=export),
+        ):
+            self.main([*args, "--output", str(directory)])
+        _, entries = images.read_manifest(directory / "offline-images.json")
+        self.assertEqual(entries["core"]["config_id"], CONFIG)
 
     def test_sources_use_pinned_images_and_normalize_file_metadata(self):
         index_url = f"https://github.com/example/quality/releases/download/v{images.VERSION}/source-index.json"
