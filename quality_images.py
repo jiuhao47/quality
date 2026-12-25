@@ -19,7 +19,7 @@ from typing import NotRequired, TypedDict, cast
 import urllib.request
 
 TOOL_ROOT = Path(__file__).resolve().parent
-VERSION = "0.1.0-rc.1"
+VERSION = "0.1.0"
 TOOLCHAIN_VERSION = "0.0.2"
 RELEASE_FILE = TOOL_ROOT / "release-images.json"
 

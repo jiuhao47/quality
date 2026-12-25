@@ -7,42 +7,34 @@ Requires Linux x86-64, Python 3.11+, and a local Docker Engine.
 
 ## Get started
 
-For MCP, use a source checkout. The public v0.0.2 tag includes MCP and
-has no binary release. These commands pin that version. If you already
-have a checkout, start with the build step in your checkout instead.
+In an empty directory, install the CLI and MCP server, then check the
+downloaded installer.
 
 ```sh
-git clone --branch v0.0.2 --depth 1 https://github.com/jiuhao47/quality.git
-cd quality
-./quality build core
-./quality --project "$PWD" quick -- quality.py
-export PATH="$PWD:$PATH"
+curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.1.0/install.sh &&
+  sh install.sh &&
+  export PATH="$HOME/.local/bin:$PATH" &&
+  quality --version &&
+  quality quick -- install.sh
 ```
 
-Configure your MCP client with the absolute path to this checkout's
-`quality` executable. For an interactive smoke test, run
-`./quality --project "$PWD" mcp` and send one JSON object per line on stdin.
+The installer pulls Core from GitHub Container Registry by digest. Core
+includes text and syntax checks, Ruff, gofmt and shfmt. Add components
+with `quality tools add markdown` or install them all with
+`quality tools add full`. Quality reuses installed components and shared
+OCI layers.
 
-```jsonl
+To try MCP, run this in the same directory. Expect `planned` for request 2
+and `passed` for request 3.
+
+```sh
+quality --project "$PWD" mcp <<'EOF'
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"quality_plan","arguments":{"files":["quality.py"]}}}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"quality_check","arguments":{"files":["quality.py"]}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"quality_plan","arguments":{"files":["install.sh"]}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"quality_check","arguments":{"files":["install.sh"]}}}
+EOF
 ```
-
-The preview should return `planned` and the check should return `passed`.
-The remainder of this guide describes the current checkout. For the
-older CLI without MCP, use the [v0.0.1 release](https://github.com/jiuhao47/quality/releases/tag/v0.0.1)
-and its [versioned documentation](https://github.com/jiuhao47/quality/tree/v0.0.1).
-
-```sh
-curl -fsSLO https://github.com/jiuhao47/quality/releases/download/v0.0.1/install.sh &&
-  sh install.sh --agents codex,claude-code,opencode
-```
-
-Without `--tools`, the installer provides Core: text and syntax checks, Ruff,
-gofmt, and shfmt. `--with-full` or `quality tools add full` installs every component.
-Installed components and shared OCI layers are reused.
 
 ## Use Quality with an agent
 
@@ -56,9 +48,10 @@ codex mcp add quality -- quality --project /absolute/project mcp
 ```
 
 For clients with JSON configuration, use a command and argument array.
-Replace the path with your own. The installer option `--agents` installs
-a Skill and leaves MCP client configuration alone. Upgrades preserve
-existing Skill files. See the [current Skill](skills/local-quality/SKILL.md)
+Replace the path with your own. To install the Skill, add
+`--agents codex,claude-code,opencode` to `sh install.sh`, listing only
+the clients you use. The installer leaves MCP configuration and existing
+Skill files in place. See the [current Skill](skills/local-quality/SKILL.md)
 for the new commands.
 
 ```json
