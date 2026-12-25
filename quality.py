@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 if sys.version_info < (3, 11):
     raise SystemExit("Quality requires Python 3.11+. Install it and rerun the command.")
@@ -370,7 +370,9 @@ class Project:
             }
         )
 
-    def manifests(self, paths: list[Path], filename: str, suffix: str) -> list[Path]:
+    def manifests(
+        self, paths: list[Path], filename: str, suffix: str, omitted: set[Path] | None = None
+    ) -> list[Path]:
         manifests = {p for p in paths if p.name == filename}
         for path in paths:
             if path.suffix != suffix:
@@ -380,6 +382,9 @@ class Project:
                 if (self.root / candidate).is_file():
                     manifests.add(candidate)
                     break
+            else:
+                if omitted is not None:
+                    omitted.add(path)
         return sorted(manifests)
 
     def rust_edition(self, path: Path) -> str:
@@ -410,12 +415,14 @@ def batches(values: list[str], size: int = 100):
 
 
 class FileResult(TypedDict):
+    changed: NotRequired[bool]
     file: str
     status: str
     reason: str
 
 
 class Diagnostic(TypedDict):
+    findings: NotRequired[list[dict]]
     tool: str
     files: list[str]
     status: str
@@ -432,6 +439,10 @@ class QuickReport:
     def __init__(self) -> None:
         self.start = time.monotonic()
         self.reports: list[dict] = []
+        self.checks: list[dict] = []
+        self.not_run: list[dict] = []
+        self.coverage: dict[str, int] = {}
+        self.input_targets: dict[str, list[str]] = {}
         self.files: list[FileResult] = []
         self.diagnostics: list[Diagnostic] = []
         self.missing_components: list[MissingComponent] = []
@@ -446,6 +457,57 @@ class QuickReport:
             }
         )
 
+    def record(self, kind: str, files: list[str], start: int) -> None:
+        findings = self.diagnostics[start:]
+        status = (
+            "incomplete"
+            if any(d["status"] == "incomplete" for d in findings)
+            else "issues"
+            if findings
+            else "passed"
+        )
+        self.checks.append(
+            {
+                "check": kind,
+                "targets": [str(Path(name)) for name in files],
+                "status": status,
+                "diagnostics": list(range(start, len(self.diagnostics))),
+            }
+        )
+
+    def merge(self, data: dict, prefix: Path = Path(".")) -> None:
+        """Keep diagnostic indexes local to the report in which they appear."""
+        offset = len(self.diagnostics)
+        for check in data.get("checks", []):
+            self.checks.append(
+                {
+                    **check,
+                    "targets": [str(prefix / f) for f in check["targets"]],
+                    "diagnostics": [offset + index for index in check["diagnostics"]],
+                }
+            )
+        for name, targets in data.get("input_targets", {}).items():
+            self.input_targets[str(prefix / name)] = [str(prefix / f) for f in targets]
+        for row in data.get("not_run", []):
+            self.not_run.append({**row, "file": str(prefix / row["file"])})
+        for item in data["diagnostics"]:
+            diagnostic: Diagnostic = item.copy()
+            diagnostic["files"] = [str(prefix / f) for f in item["files"]]
+            if "findings" in item:
+                diagnostic["findings"] = [
+                    {**finding, "file": str(prefix / finding["file"])}
+                    if "file" in finding
+                    else finding
+                    for finding in item["findings"]
+                ]
+            self.diagnostics.append(diagnostic)
+        for missing in data["missing_components"]:
+            add_missing(self, missing["component"], [str(prefix / f) for f in missing["files"]])
+        for item in data["files"]:
+            entry: FileResult = item.copy()
+            entry["file"] = str(prefix / entry["file"])
+            self.files.append(entry)
+
     def data(self) -> dict:
         incomplete = (
             bool(self.missing_components)
@@ -454,13 +516,20 @@ class QuickReport:
         )
         failed = any(item["status"] == "issues" for item in self.diagnostics)
         status = "incomplete" if incomplete else "issues" if failed else "passed"
-        formatted = sum(file["status"] == "formatted" for file in self.files)
+        formatted = sum(
+            file["status"] == "formatted" or file.get("changed", False) for file in self.files
+        )
         skipped = sum(file["status"] in {"skipped", "ignored"} for file in self.files)
         partial = sum(file["status"] == "partial" for file in self.files)
         checked = len(self.files) - skipped - partial
         elapsed = round(time.monotonic() - self.start, 3)
         return {
             "version": VERSION,
+            "report_version": 1,
+            "checks": self.checks,
+            "not_run": self.not_run,
+            **({"coverage": self.coverage} if self.coverage else {}),
+            **({"input_targets": self.input_targets} if self.input_targets else {}),
             "status": status,
             "checked": checked,
             "formatted": formatted,
@@ -479,10 +548,14 @@ class QuickReport:
             print(json.dumps(data))
         else:
             for file in self.files:
+                if file.get("changed") and status == "incomplete":
+                    print(f"Changed {file['file']}")
                 if file["status"] in {"skipped", "ignored"}:
                     print(f"Skipped {file['file']} ({file['reason']})")
                 if file["status"] == "partial":
                     print(f"Partial {file['file']} ({file['reason']})")
+            for row in self.not_run:
+                print(f"Not run · {row['check']} · {row['file']} ({row['reason']})")
             for missing in self.missing_components:
                 print(f"Install {missing['component']} · {missing['install_command']}")
             for item in self.diagnostics:
@@ -639,6 +712,40 @@ def shfmt_explicit_path(project: Project, file: str) -> bool:
     return bool(result.stdout or result.returncode)
 
 
+def pyright_diagnostics(
+    report: QuickReport, scope: list[str], result: subprocess.CompletedProcess[str], output: str
+) -> None:
+    tool = "pyright"
+    try:
+        entries = json.loads(result.stdout)["generalDiagnostics"]
+    except (ValueError, KeyError, TypeError):
+        entries = []
+    if not entries:
+        report.notice(tool, scope, "incomplete", output or "Pyright did not report diagnostics")
+        return
+    parsed = []
+    messages = []
+    for entry in entries:
+        position = entry.get("range", {}).get("start", {})
+        name = entry.get("file", "").removeprefix("/workspace/")
+        finding = {"tool": tool, "message": entry["message"], "severity": entry["severity"]}
+        if name:
+            finding["file"] = name
+        if position:
+            finding.update(line=position["line"] + 1, column=position["character"] + 1)
+            name += f":{finding['line']}:{finding['column']}"
+        if rule := entry.get("rule"):
+            finding["rule"] = rule
+        parsed.append(finding)
+        messages.append(
+            f"{name} - {entry['severity']}: {entry['message']}" + (f" ({rule})" if rule else "")
+        )
+    if result.stderr.strip():
+        messages.append(result.stderr.strip())
+    report.notice(tool, scope, "issues", "\n".join(messages))
+    report.diagnostics[-1]["findings"] = parsed
+
+
 def quick_tool(
     project: Project,
     report: QuickReport,
@@ -665,6 +772,9 @@ def quick_tool(
         report.notice(tool, scope, "incomplete", str(error))
         return
     output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+    if tool == "pyright" and result.returncode == 1:
+        pyright_diagnostics(report, scope, result, output)
+        return
     if result.returncode:
         # Ruff and Prettier use exit 2 for configuration errors as well as
         # some syntax errors. Preserve the tool's native diagnostic.
@@ -675,9 +785,7 @@ def quick_tool(
             or tool == "gofmt"
             or "SyntaxError:" in output
         )
-        if writing and (
-            "EACCES" in output or "Permission denied" in output or "permission denied" in output
-        ):
+        if writing:
             source_issue = False
         report.notice(
             tool,
@@ -771,7 +879,9 @@ def quick(args: argparse.Namespace) -> int:
     if args.fix and safe_to_write:
         for command, _, write, files in prepared:
             for batch in batches(files, size=1 if command[0] == "tofu" else 100):
+                start = len(report.diagnostics)
                 quick_tool(project, report, [*command, *write], batch, writing=True)
+                report.record(command[0] + ":write", batch, start)
 
     for path, (file, before) in selected.items():
         if file["status"] in {"skipped", "ignored"}:
@@ -783,15 +893,31 @@ def quick(args: argparse.Namespace) -> int:
             continue
         if after != before:
             file["status"] = "formatted"
+            file["changed"] = True
         if not args.format_only:
+            start = len(report.diagnostics)
             for diagnostic in hygiene_diagnostics(path, after):
                 report.notice("hygiene", [str(path)], "issues", diagnostic)
+            report.record("hygiene", [str(path)], start)
 
     for command, check, _, files in prepared:
         for batch in batches(files, size=1 if command[0] == "tofu" else 100):
+            start = len(report.diagnostics)
             quick_tool(project, report, [*command, *check], batch)
+            report.record(command[0] + ":format", batch, start)
             if command[0] == "ruff" and not args.format_only:
+                start = len(report.diagnostics)
                 quick_tool(project, report, ["ruff", "check", "--force-exclude"], batch)
+                report.record("ruff:check", batch, start)
+    failures = {
+        name
+        for item in report.diagnostics
+        if item["status"] == "incomplete"
+        for name in item["files"]
+    }
+    for entry in report.files:
+        if entry["file"] in failures and entry["status"] in {"checked", "formatted"}:
+            entry.update(status="partial", reason="tool did not complete")
     return report.finish(args.json, color=args.color)
 
 
@@ -905,7 +1031,7 @@ def doctor(args: argparse.Namespace) -> int:
 # corresponds to the same tool and scope at selection and execution time.
 FILE_CHECKS = {
     "python": (PYTHON, ["ruff", "check"]),
-    "python:types": (PYTHON, ["pyright"]),
+    "python:types": (PYTHON, ["pyright", "--outputjson"]),
     "shell:lint": (SHELL, ["shellcheck", "--severity=warning"]),
     "yaml:lint": ({".yaml", ".yml"}, ["yamllint"]),
     "markdown:lint": ({".md"}, ["markdownlint-cli2"]),
@@ -1131,6 +1257,7 @@ def select_check_files(
     kind: str,
     *,
     automatic: bool = False,
+    omitted: set[Path] | None = None,
 ) -> list[Path]:
     if kind == "hygiene":
         return [path for path in paths if is_text(path, project.file_suffix(path))]
@@ -1178,16 +1305,18 @@ def select_check_files(
     if kind == "rust":
         return [path for path in paths if path.suffix == ".rs"]
     if kind == "rust:analysis":
-        return project.manifests(paths, "Cargo.toml", ".rs")
+        return project.manifests(paths, "Cargo.toml", ".rs", omitted)
     if kind in {"go-vet", "go:analysis"}:
-        return project.manifests(paths, "go.mod", ".go")
+        return project.manifests(paths, "go.mod", ".go", omitted)
     if kind == "dockerfile:lint":
         return [path for path in paths if dockerfile(path)]
-    return [
-        path
-        for path in paths
-        if path.suffix in {".yml", ".yaml"} and path.parts[:2] == (".github", "workflows")
-    ]
+    if kind == "github-actions:lint":
+        return [
+            path
+            for path in paths
+            if path.suffix in YAML and path.parts[:2] == (".github", "workflows")
+        ]
+    raise ValueError(f"unknown check: {kind}")
 
 
 def check_profile(kind: str) -> str:
@@ -1256,6 +1385,29 @@ def selected_checks(args: argparse.Namespace) -> tuple[str, ...]:
             return ("go-vet",)
         case _:
             return ("hygiene",)
+
+
+def plan_checks(
+    project: Project, paths: list[Path], args: argparse.Namespace, not_run: list[dict]
+) -> dict[str, list[str]]:
+    checks = {}
+    automatic = args.command == "lint-all"
+    for kind in selected_checks(args):
+        omitted: set[Path] = set()
+        targets = select_check_files(project, paths, kind, automatic=automatic, omitted=omitted)
+        if automatic and kind in {"javascript:lint", "typescript:types"}:
+            omitted = set(select_check_files(project, paths, kind)).difference(targets)
+        for path in sorted(omitted):
+            not_run.append(
+                {
+                    "file": str(path),
+                    "check": kind,
+                    "reason": f"No {CONFIG_REQUIREMENTS[kind]} found",
+                }
+            )
+        if targets:
+            checks[kind] = [str(path) for path in targets]
+    return checks
 
 
 def schema_check(
@@ -1371,8 +1523,19 @@ def check_worker(args: argparse.Namespace) -> int:
     jobs: list[CheckJob] = json.load(sys.stdin)
     report = QuickReport()
     for job in jobs:
+        start = len(report.diagnostics)
         check_in_worker(project, report, job)
+        report.record(job["kind"], job["files"], start)
     files = dict.fromkeys(file for job in jobs for file in job["files"])
+    completed = set()
+    for check in report.checks:
+        blocked = {
+            file
+            for index in check["diagnostics"]
+            if report.diagnostics[index]["status"] == "incomplete"
+            for file in report.diagnostics[index]["files"]
+        }
+        completed.update(set(check["targets"]) - blocked)
     failures = {
         file: item["tool"]
         for item in report.diagnostics
@@ -1382,7 +1545,11 @@ def check_worker(args: argparse.Namespace) -> int:
     report.files.extend(
         {
             "file": file,
-            "status": "partial" if file in failures else "checked",
+            "status": "skipped"
+            if file not in completed
+            else "partial"
+            if file in failures
+            else "checked",
             "reason": f"{failures[file]} did not complete" if file in failures else "",
         }
         for file in files
@@ -1398,19 +1565,26 @@ def progress(args: argparse.Namespace, message: str) -> None:
 def run_checks(
     args: argparse.Namespace, project: Project, release: dict[str, ImageSpec]
 ) -> QuickReport:
+    results = QuickReport()
     checks = getattr(args, "checks", None)
     if checks is None:
         paths = project.discover(args.paths)
-        checks = {
-            kind: [
-                str(p)
-                for p in select_check_files(
-                    project, paths, kind, automatic=args.command == "lint-all"
-                )
-            ]
-            for kind in selected_checks(args)
-        }
-    results = QuickReport()
+        checks = plan_checks(project, paths, args, results.not_run)
+    else:
+        results.not_run.extend(args.not_run)
+    for row in results.not_run:
+        if row["check"] in args.capability:
+            results.files.append(
+                {"file": row["file"], "status": "skipped", "reason": row["reason"]}
+            )
+            results.checks.append(
+                {
+                    "check": row["check"],
+                    "targets": [row["file"]],
+                    "status": "incomplete",
+                    "diagnostics": [],
+                }
+            )
     groups: dict[str, list[CheckJob]] = {}
     refs: dict[str, str | None] = {}
     override = requested_image(args.image) if args.image else None
@@ -1425,6 +1599,9 @@ def run_checks(
             groups.setdefault(image, []).append({"kind": kind, "files": files})
         else:
             add_missing(results, kind if kind in COMPONENTS else capability_name(profile), files)
+            results.checks.append(
+                {"check": kind, "targets": files, "status": "incomplete", "diagnostics": []}
+            )
             results.files.extend(
                 {
                     "file": file,
@@ -1443,7 +1620,11 @@ def run_checks(
                 errors="replace",
             )
         files = list(dict.fromkeys(file for job in jobs for file in job["files"]))
+        start = len(results.diagnostics)
         collect_quick(results, files, run.returncode, run.stdout, run.stderr)
+        if not run.stdout or run.returncode not in {0, 1, 2}:
+            for job in jobs:
+                results.record(job["kind"], job["files"], start)
     combined: dict[str, FileResult] = {}
     for result in results.files:
         name = result["file"]
@@ -1577,9 +1758,7 @@ def collect_quick(
     report: QuickReport, files: list[str], status: int, output: str, error: str
 ) -> None:
     if status in {0, 1, 2} and output:
-        result = json.loads(output)
-        report.files.extend(result["files"])
-        report.diagnostics.extend(result["diagnostics"])
+        report.merge(json.loads(output))
     else:
         detail = error.strip() or output.strip() or f"Docker exited with status {status}"
         report.notice("docker", files, "incomplete", detail)
@@ -1667,7 +1846,13 @@ def route_quick(
     report: QuickReport,
     release: dict[str, ImageSpec],
 ) -> tuple[dict[str, list[str]], list[str]]:
-    selected = quick_paths(project, args.paths, report, read_source=False)
+    # Explicit inputs have already passed the shared host planner. The worker
+    # still reads the actual bytes and verifies native tool exclusions.
+    selected = (
+        [Path(value) for value in args.paths]
+        if hasattr(args, "checks")
+        else list(quick_paths(project, args.paths, report, read_source=False))
+    )
     if not selected:
         return {}, []
     if args.image:
@@ -1705,11 +1890,7 @@ def route_quick(
     base = next((image for image in assignments.values() if image), None)
     base = base or image_for("core")
     if args.format_only:
-        selected = {
-            path: selection
-            for path, selection in selected.items()
-            if path not in assignments or assignments[path]
-        }
+        selected = [path for path in selected if path not in assignments or assignments[path]]
         report.files.extend(
             {"file": str(path), "status": "skipped", "reason": "formatter unavailable"}
             for path, image in assignments.items()
@@ -1811,6 +1992,10 @@ def container(args: argparse.Namespace) -> int:
 
     if args.command not in {"versions", "run", "shell"}:
         report = execute(args, Project(project), release)
+        if not report.files and not report.diagnostics:
+            report.not_run.append(
+                {"file": ".", "check": args.command, "reason": "No applicable files discovered"}
+            )
         return report.finish(args.json, color=args.color)
 
     profile = COMPONENTS[args.component] if args.component else "core"
@@ -1966,19 +2151,17 @@ def main(argv: list[str] | None = None) -> int:
                 return worker(args)
             finally:
                 Path("/quality-work/finished").touch()
-        if args.command == "plan" or args.compact:
-            from quality_agent import agent_command
-
-            return agent_command(args)
-        if getattr(args, "path_alias", None) or getattr(args, "details", False):
-            parser.error("--path-alias and --details require plan or --compact")
         if (
-            args.command in reporting
-            and args.paths
-            and (
-                args.command == "quick"
-                or not any((Path(args.project) / name).is_dir() for name in args.paths)
-            )
+            args.command != "plan"
+            and not args.compact
+            and (getattr(args, "path_alias", None) or getattr(args, "details", False))
+        ):
+            parser.error("--path-alias and --details require plan or --compact")
+        if args.command in reporting and (
+            args.command == "plan"
+            or args.compact
+            or args.command == "quick"
+            or any(not (Path(args.project) / name).is_dir() for name in args.paths)
         ):
             from quality_agent import agent_command
 

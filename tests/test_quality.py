@@ -181,6 +181,50 @@ class ProjectTests(unittest.TestCase):
         )
         self.assertEqual(quality.install_profiles(["cpp"]), ["cpp-format"])
 
+    def test_check_catalog_and_component_routing_are_complete(self):
+        catalog = quality.check_catalog()
+        self.assertEqual(set(catalog), set(quality.CHECK_CAPABILITIES))
+        for kind, record in catalog.items():
+            self.assertEqual(record["component"], quality.check_profile(kind))
+            self.assertTrue(record["tools"])
+            with tempfile.TemporaryDirectory() as directory:
+                quality.select_check_files(quality.Project(Path(directory)), [], kind)
+        self.assertEqual(set(quality.PROFILE_VERSIONS), set(quality.CAPABILITIES))
+        self.assertEqual(
+            {record["component"] for record in catalog.values()}
+            | quality.OPTIONAL_FORMATTERS.keys(),
+            set(quality.CAPABILITIES),
+        )
+
+    def test_failed_formatter_reports_changed_files_and_incomplete_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "a.go"
+            source.write_text("package main\n")
+
+            def run(command, **kwargs):
+                if "-w" in command:
+                    source.write_text("package main\n\n")
+                    return subprocess.CompletedProcess(command, 1, "", "write failed")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with (
+                patch.object(quality.shutil, "which", return_value="/bin/gofmt"),
+                patch.object(quality.subprocess, "run", side_effect=run),
+                contextlib.redirect_stdout(io.StringIO()) as output,
+            ):
+                status = quality.main(
+                    ["--worker", "--project", directory, "quick", "--fix", "--json", "--", "a.go"]
+                )
+            data = json.loads(output.getvalue())
+            self.assertEqual(status, 2, data)
+            self.assertEqual(data["formatted"], 1)
+            self.assertEqual(data["partial"], 1)
+            self.assertEqual(data["checks"][0]["status"], "incomplete")
+            self.assertEqual(data["checks"][0]["diagnostics"], [0])
+            from quality_agent import summarize
+
+            self.assertEqual(summarize(data)["formatted"], ["a.go"])
+
 
 if __name__ == "__main__":
     unittest.main()

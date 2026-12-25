@@ -29,7 +29,9 @@ def relative_file(root: Path, aliases: list[Path], value: str) -> Path:
     return path
 
 
-def file_checks(project: core.Project, path: Path, options: argparse.Namespace) -> dict[str, str]:
+def file_checks(
+    project: core.Project, path: Path, options: argparse.Namespace, not_run: list[dict]
+) -> dict[str, str]:
     if options.command in {"quick", "format-check", "format"}:
         suffix = project.file_suffix(path)
         if not core.is_text(path, suffix):
@@ -45,14 +47,8 @@ def file_checks(project: core.Project, path: Path, options: argparse.Namespace) 
         if options.fix and options.compact and not any(name.endswith(":format") for name in checks):
             raise ValueError("no formatter for this file type")
         return checks
-    result = {}
-    for kind in core.selected_checks(options):
-        targets = core.select_check_files(
-            project, [path], kind, automatic=options.command == "lint-all"
-        )
-        if targets:
-            result[kind] = str(targets[0])
-    return result
+    checks = core.plan_checks(project, [path], options, not_run)
+    return {kind: targets[0] for kind, targets in checks.items()}
 
 
 def config_files(project: core.Project, path: Path, checks: dict[str, str]) -> set[str]:
@@ -85,7 +81,7 @@ def open_project(root: Path) -> core.Project:
     return core.Project(root)
 
 
-def plan(args: argparse.Namespace) -> dict:
+def plan(args: argparse.Namespace, projects: dict[Path, core.Project], *, scan: bool) -> dict:
     root = Path(args.project).resolve()
     if not root.is_dir():
         raise ValueError(f"project directory {root} does not exist")
@@ -94,11 +90,19 @@ def plan(args: argparse.Namespace) -> dict:
     aliases = [Path(alias) for alias in args.path_alias]
     if any(not alias.is_absolute() or ".." in alias.parts for alias in aliases):
         raise ValueError("path aliases must be absolute directories")
-    projects = {root: open_project(root)}
+    projects[root] = open_project(root)
     groups: dict[Path, dict] = {}
     skipped = []
     seen = set()
-    for value in args.paths:
+    explicit = args.paths
+    discovered = []
+    if scan:
+        directories = [value for value in args.paths if (root / value).is_dir()]
+        if directories:
+            explicit = [value for value in args.paths if value not in directories]
+            discovered = projects[root].discover(directories)
+    for index, value in enumerate([*explicit, *map(str, discovered)]):
+        automatic = index >= len(explicit)
         try:
             path = relative_file(root, aliases, value)
             if path in seen:
@@ -116,13 +120,20 @@ def plan(args: argparse.Namespace) -> dict:
             project = projects[directory]
             file = (root / path).relative_to(directory)
             if not project.active(file):
+                if automatic:
+                    continue
                 raise ValueError("excluded by worktree file selection")
+            not_run = []
+            checks = file_checks(project, file, args, not_run)
+            if not checks:
+                if automatic:
+                    continue
+                if not_run:
+                    raise ValueError(not_run[0]["reason"])
+                raise ValueError("no applicable checks for the selected mode or capability")
             with (directory / file).open("rb") as source:
                 if any(b"\0" in chunk for chunk in iter(lambda: source.read(65536), b"")):
                     raise ValueError("binary file")
-            checks = file_checks(project, file, args)
-            if not checks:
-                raise ValueError("no applicable checks for the selected mode or capability")
             configs = config_files(project, file, checks)
             if (directory / "quality.toml").is_file():
                 configs.add("quality.toml")
@@ -131,6 +142,11 @@ def plan(args: argparse.Namespace) -> dict:
             )
             group["files"].append(str(file))
             group["configs"].update(configs)
+            if not_run:
+                group.setdefault("not_run", []).extend(not_run)
+            targets = set(checks.values())
+            if targets != {str(file)}:
+                group.setdefault("input_targets", {})[str(file)] = sorted(targets)
             if project.verification:
                 group["project_verification"] = project.verification
             for kind, target in checks.items():
@@ -141,9 +157,7 @@ def plan(args: argparse.Namespace) -> dict:
         group["configs"] = sorted(group["configs"])
         group["checks"] = {kind: sorted(files) for kind, files in group["checks"].items()}
         broader = {
-            kind: files
-            for kind, files in group["checks"].items()
-            if kind in {"go:analysis", "go-vet", "rust:analysis"}
+            kind: files for kind, files in group["checks"].items() if kind in core.MODULE_CONFIGS
         }
         if "typescript:types" in group["checks"]:
             broader["typescript:types"] = [
@@ -151,9 +165,14 @@ def plan(args: argparse.Namespace) -> dict:
             ]
         if broader:
             group["module_checks"] = broader
+    blocked = any(
+        row["check"] in args.capability
+        for group in groups.values()
+        for row in group.get("not_run", [])
+    )
     unused = set(args.capability).difference(*(group["checks"] for group in groups.values()))
     result = {
-        "status": "incomplete" if skipped or unused else "planned",
+        "status": "incomplete" if skipped or unused or blocked else "planned",
         "mode": args.command,
         "projects": list(groups.values()),
     }
@@ -173,6 +192,8 @@ RUFF = re.compile(r"^([A-Z]+\d+) (.+)$")
 
 
 def findings(item: dict) -> list[dict]:
+    if "findings" in item:
+        return [{**row, "message": row["message"][:500]} for row in item["findings"]]
     tool = item["tool"]
     lines = item["output"].splitlines()
     result = []
@@ -218,7 +239,11 @@ def findings(item: dict) -> list[dict]:
 
 def summarize(data: dict) -> dict:
     result = {"status": data["status"], "checked": data["checked"]}
-    formatted = [entry["file"] for entry in data["files"] if entry["status"] == "formatted"]
+    formatted = [
+        entry["file"]
+        for entry in data["files"]
+        if entry["status"] == "formatted" or entry.get("changed")
+    ]
     if formatted:
         result["formatted"] = formatted
     skipped = [
@@ -226,6 +251,13 @@ def summarize(data: dict) -> dict:
     ]
     if skipped:
         result["skipped"] = skipped
+    if data.get("not_run"):
+        result["not_run"] = data["not_run"]
+        result["checks_run"] = list(
+            dict.fromkeys(
+                item["check"] for item in data["checks"] if item["status"] != "incomplete"
+            )
+        )
     if data["missing_components"]:
         result["missing_components"] = data["missing_components"]
     issues, blocked = [], []
@@ -245,12 +277,43 @@ def summarize(data: dict) -> dict:
     return result
 
 
-def run_groups(args: argparse.Namespace, selection: dict) -> core.QuickReport:
+def coverage(group: dict, report: core.QuickReport) -> dict[str, int]:
+    states = {item["file"]: item["status"] for item in report.files}
+    counts = {
+        "requested": len(group["files"]),
+        "completed": 0,
+        "partial": 0,
+        "uncovered": 0,
+        "targets": len(states),
+    }
+    for name in group["files"]:
+        targets = group.get("input_targets", {}).get(name, [name])
+        statuses = {states.get(target) for target in targets}
+        if statuses <= {"formatted", "checked"}:
+            counts["completed"] += 1
+        elif statuses.intersection({"partial", "formatted", "checked"}):
+            counts["partial"] += 1
+        else:
+            counts["uncovered"] += 1
+    return counts
+
+
+def run_groups(
+    args: argparse.Namespace, selection: dict, projects: dict[Path, core.Project]
+) -> core.QuickReport:
     combined = core.QuickReport()
     for entry in selection.get("skipped", []):
         combined.files.append(
             {"file": entry["file"], "status": "skipped", "reason": entry["reason"]}
         )
+    count = len(combined.files)
+    combined.coverage = {
+        "requested": count,
+        "completed": 0,
+        "partial": 0,
+        "uncovered": count,
+        "targets": 0,
+    }
     for kind in selection.get("unused_capabilities", []):
         combined.notice("quality", [], "incomplete", f"No applicable files for {kind}")
     groups = selection["projects"]
@@ -263,13 +326,26 @@ def run_groups(args: argparse.Namespace, selection: dict) -> core.QuickReport:
             "format requires a complete selection in one worktree (no files written)",
         )
         if args.compact or len(groups) != 1:
+            for group in groups:
+                combined.coverage["requested"] += len(group["files"])
+                combined.coverage["uncovered"] += len(group["files"])
+                prefix = Path(group["project"]).relative_to(Path(args.project).resolve())
+                combined.files.extend(
+                    {
+                        "file": str(prefix / name),
+                        "status": "skipped",
+                        "reason": "write preflight failed",
+                    }
+                    for name in group["files"]
+                )
             return combined
     for group in groups:
-        project = open_project(Path(group["project"]))
+        project = projects[Path(group["project"])]
         scoped = argparse.Namespace(**vars(args))
         scoped.project, scoped.paths = str(project.root), group["files"]
         scoped.workers = []
         scoped.checks = group["checks"]
+        scoped.not_run = group.get("not_run", [])
         scoped.fix = args.fix and not blocked_write
         try:
             core.progress(scoped, "Preparing Docker engine")
@@ -282,20 +358,15 @@ def run_groups(args: argparse.Namespace, selection: dict) -> core.QuickReport:
                 for name in scoped.paths
             )
         prefix = project.root.relative_to(Path(args.project).resolve())
-        combined.reports.append(
-            {**report.data(), "project": str(project.root), "workers": scoped.workers}
-        )
-        combined.files.extend({**item, "file": str(prefix / item["file"])} for item in report.files)
-        for item in report.diagnostics:
-            combined.notice(
-                item["tool"],
-                [str(prefix / name) for name in item["files"]],
-                item["status"],
-                item["output"],
-            )
-        for missing in report.missing_components:
-            core.add_missing(
-                combined, missing["component"], [str(prefix / name) for name in missing["files"]]
+        report.input_targets = group.get("input_targets", {})
+        report.coverage = coverage(group, report)
+        for name, count in report.coverage.items():
+            combined.coverage[name] += count
+        data = report.data()
+        combined.merge(data, prefix)
+        if args.compact:
+            combined.reports.append(
+                {**data, "project": str(project.root), "workers": scoped.workers}
             )
     return combined
 
@@ -307,6 +378,8 @@ def compact_result(args: argparse.Namespace, selection: dict, combined: core.Qui
         summary = summarize(report)
         if "module_checks" in group:
             summary["module_checks"] = group["module_checks"]
+            if len(groups) > 1:
+                summary["coverage"] = report["coverage"]
         if len(groups) > 1 or Path(group["project"]) != Path(args.project).resolve():
             summary["project"] = group["project"]
         summaries.append(summary)
@@ -315,6 +388,8 @@ def compact_result(args: argparse.Namespace, selection: dict, combined: core.Qui
     else:
         result = {"checked": sum(s["checked"] for s in summaries), "projects": summaries}
     result["status"] = combined.data()["status"]
+    if any("module_checks" in group for group in groups):
+        result["coverage"] = combined.coverage
     if not combined.reports and args.fix:
         result["error"] = combined.diagnostics[-1]["output"]
     if selection["status"] == "incomplete":
@@ -335,12 +410,15 @@ def agent_command(args: argparse.Namespace) -> int:
         if args.capability and args.command != "check":
             raise ValueError("capabilities require check mode")
     core.progress(args, "Planning file scope")
-    selection = plan(args)
+    projects = {}
+    selection = plan(
+        args, projects, scan=not preview and not args.compact and args.command != "quick"
+    )
     if preview:
         result = selection
         core.progress(args, "Finished")
     else:
-        combined = run_groups(args, selection)
+        combined = run_groups(args, selection, projects)
         if combined.data()["status"] != "incomplete":
             core.progress(args, "Finished")
         if not args.compact:

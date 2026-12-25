@@ -100,6 +100,15 @@ class PlanTests(unittest.TestCase):
             result = self.invoke("plan", "--capability", "go:analysis", "--", name)
             self.assertEqual(result["projects"][0]["module_checks"], {"go:analysis": ["go.mod"]})
 
+    def test_missing_go_module_explains_automatic_and_required_checks(self):
+        (self.root / "main.go").touch()
+        auto = self.invoke("plan", "--mode", "lint-all", "--", "main.go")
+        group = auto["projects"][0]
+        self.assertEqual(group["checks"], {"hygiene": ["main.go"]})
+        self.assertEqual(group["not_run"][0]["reason"], "No go.mod found")
+        explicit = self.invoke("plan", "--mode", "go-vet", "--", "main.go", status=2)
+        self.assertEqual(explicit["skipped"][0]["reason"], "No go.mod found")
+
     def test_external_project_config_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:
             other = Path(directory) / "outside.toml"

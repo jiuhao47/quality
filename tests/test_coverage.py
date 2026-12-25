@@ -77,6 +77,9 @@ class CoverageTests(unittest.TestCase):
             self.assertIn("README.md", str(report))
         (self.root / "a.py").write_text("import quality_fixture_uninstalled_23987\n")
         reports = self.reports("type-check", ["a.py"], 1, 1)
+        self.assertEqual(
+            reports[0]["diagnostics"][0]["findings"][0]["rule"], "reportMissingImports"
+        )
         for report in reports:
             self.assertIn("reportMissingImports", str(report))
             self.assertNotIn("blocked", report)
@@ -88,6 +91,45 @@ class CoverageTests(unittest.TestCase):
         for value in ("'wrong'", "42"):
             (self.root / "a.ts").write_text(f"const expected: number = {value};\n")
             reports = self.reports("check", ["a.ts", "b.ts"], 2, 1, "typescript:types")
+            self.assertEqual(reports[0]["coverage"]["uncovered"], 1)
             for report in reports:
                 self.assertIn("b.ts", str(report))
                 self.assertEqual("TS2322" in str(report), value == "'wrong'")
+
+    def test_directory_does_not_hide_an_explicit_uncovered_file(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs/guide.md").touch()
+        result = subprocess.run(
+            [*self.command, "type-check", "--json", "--", "docs", "README.md"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual([row["file"] for row in report["files"]], ["README.md"])
+        self.assertEqual(report["coverage"]["uncovered"], 1)
+
+    @unittest.skipUnless(os.environ.get("QUALITY_DOCKER_TESTS") == "1", "requires Core")
+    def test_automatic_typescript_fallback_is_visible(self):
+        (self.root / "a.ts").write_text("const value: number = 'wrong';\n")
+        full, compact, tool = self.reports("lint-all", ["a.ts"], 0, 1)
+        self.assertEqual(full["report_version"], 1)
+        self.assertEqual([entry["check"] for entry in full["checks"]], ["hygiene"])
+        for report in (full, compact, tool):
+            self.assertIn("typescript:types", {row["check"] for row in report["not_run"]})
+        self.assertEqual(compact["checks_run"], ["hygiene"])
+        self.assertEqual(compact, tool)
+
+    @unittest.skipUnless(os.environ.get("QUALITY_DOCKER_TESTS") == "1", "requires Go")
+    def test_module_inputs_and_targets_are_counted_separately(self):
+        (self.root / "go.mod").write_text("module local/sample\n\ngo 1.23\n")
+        files = ["a.go", "b.go", "c.go"]
+        for file in files:
+            (self.root / file).write_text("package sample\n")
+        reports = self.reports("go-vet", files, 0, 1)
+        self.assertEqual(reports[0]["input_targets"], {file: ["go.mod"] for file in files})
+        for report in reports:
+            self.assertEqual(
+                report["coverage"],
+                {"requested": 3, "completed": 3, "partial": 0, "uncovered": 0, "targets": 1},
+            )
